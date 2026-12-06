@@ -697,6 +697,8 @@ private:
 
 private:
   void nextRequest();
+  // Reports every queued request as failed, so their downloads show an error.
+  void failQueuedRequests(const QString& message);
   void requestFinished(std::list<NXMRequestInfo>::iterator iter);
   MOBase::IPluginGame* getGame(QString gameName) const;
   QString getOldModsURL(QString gameName) const;
@@ -712,6 +714,8 @@ private:
   QQueue<NXMRequestInfo> m_RequestQueue;
   PluginContainer* m_PluginContainer{nullptr};
   APIUserAccount m_User;
+  // Set while an expired access token is being refreshed for queued requests.
+  bool m_RefreshingTokens{false};
 };
 
 #endif  // NEXUSINTERFACE_H

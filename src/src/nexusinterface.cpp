@@ -19,6 +19,8 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "nexusinterface.h"
 
+#include <utility>
+
 #include "bbcode.h"
 #include "iplugingame.h"
 #include "nexuscachedirectory.h"
@@ -286,6 +288,24 @@ NexusInterface::NexusInterface(Settings* s)
 
   connect(m_AccessManager, &NXMAccessManager::credentialsReceived, this,
           &NexusInterface::setUserAccount);
+
+  // A token refresh started by nextRequest() that fails never reaches
+  // loginCompleted(), so fail the waiting requests here instead of leaving
+  // their downloads stuck.
+  connect(m_AccessManager, &NXMAccessManager::updateOAuthState, this,
+          [this](NXMAccessManager::OAuthState state, const QString& message) {
+            if (!m_RefreshingTokens) {
+              return;
+            }
+            if (state == NXMAccessManager::OAuthState::Error ||
+                state == NXMAccessManager::OAuthState::Cancelled) {
+              m_RefreshingTokens = false;
+              failQueuedRequests(
+                  tr("The Nexus login expired and could not be renewed (%1). "
+                     "Log in again in Settings > Nexus.")
+                      .arg(message));
+            }
+          });
 }
 
 NexusInterface::~NexusInterface()
@@ -320,7 +340,29 @@ void NexusInterface::setCacheDirectory(const QString& directory)
 
 void NexusInterface::loginCompleted()
 {
+  if (m_RefreshingTokens) {
+    m_RefreshingTokens = false;
+    const auto tokens = m_AccessManager->tokens();
+    const bool stillExpired =
+        tokens && !tokens->accessToken.isEmpty() && tokens->isExpired();
+    if (!m_AccessManager->validated() || stillExpired) {
+      failQueuedRequests(tr("The Nexus login expired and could not be renewed. "
+                            "Log in again in Settings > Nexus."));
+      return;
+    }
+  }
   nextRequest();
+}
+
+void NexusInterface::failQueuedRequests(const QString& message)
+{
+  const QQueue<NXMRequestInfo> queued = std::exchange(m_RequestQueue, {});
+  log::warn("nexus: failing {} queued request(s): {}", queued.size(), message);
+  for (const NXMRequestInfo& info : queued) {
+    emit nxmRequestFailed(info.m_GameName, info.m_ModID, info.m_FileID,
+                          info.m_UserData, info.m_ID, 0, message);
+  }
+  emit requestsChanged(getAPIStats(), m_User);
 }
 
 void NexusInterface::setUserAccount(const APIUserAccount& user)
@@ -848,6 +890,12 @@ void NexusInterface::nextRequest()
     return;
   }
 
+  // Requests wait in the queue until the token refresh ends in
+  // loginCompleted() or a failed OAuth state.
+  if (m_RefreshingTokens) {
+    return;
+  }
+
   if (!getAccessManager()->validated()) {
     if (!getAccessManager()->validateAttempted()) {
       emit needLogin();
@@ -874,6 +922,20 @@ void NexusInterface::nextRequest()
                           .arg(time.secsTo(targetTime) % 60);
 
     log::warn("{}", warning);
+    return;
+  }
+
+  // Refresh an expired token before taking the request off the queue. The
+  // request used to be dequeued first and then dropped here, so after the
+  // refresh nothing was left to send and the download hung forever (#224).
+  if (const auto queuedTokens = m_AccessManager->tokens();
+      queuedTokens && !queuedTokens->accessToken.isEmpty() &&
+      queuedTokens->isExpired()) {
+    log::info("nexus: access token expired, refreshing before {} queued "
+              "request(s)",
+              m_RequestQueue.size());
+    m_RefreshingTokens = true;
+    m_AccessManager->connectOrRefresh(*queuedTokens);
     return;
   }
 
@@ -1005,10 +1067,6 @@ void NexusInterface::nextRequest()
 
   QNetworkRequest request(url);
   if (!currentTokens->accessToken.isEmpty()) {
-    if (currentTokens->isExpired()) {
-      m_AccessManager->connectOrRefresh(*currentTokens);
-      return;
-    }
     if (postData.object().isEmpty()) {
       if (!requestIsDelete) {
         info.m_Reply = m_AccessManager->makeOAuthGetRequest(url);
