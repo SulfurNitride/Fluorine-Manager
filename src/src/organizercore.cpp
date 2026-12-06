@@ -50,6 +50,7 @@
 #include <uibase/filesystemutilities.h>
 #include <uibase/utility.h>
 #include "fluorineconfig.h"
+#include "prefixinipaths.h"
 #include "prefixsymlinks.h"
 #include "protonlauncher.h"
 #include "wineprefix.h"
@@ -333,6 +334,19 @@ QString resolvePrefixGameDocumentsDir(const WinePrefix& prefix,
                                       const QString& dataDirName)
 {
   return QDir(prefix.myGamesPath()).filePath(dataDirName);
+}
+
+// Folder in the prefix that holds the game's INI/settings files. Bethesda
+// games use My Games; others (Cyberpunk 2077) declare their own folder (#226).
+QString resolvePrefixGameIniDir(const WinePrefix& prefix,
+                                const IPluginGame* managedGame,
+                                const QString& dataDirName)
+{
+  const QString documents = managedGame != nullptr
+                                ? managedGame->documentsDirectory().absolutePath()
+                                : QString{};
+  return prefixIniDirectory(prefix.myGamesPath(), prefix.userProfilePath(),
+                            documents, dataDirName);
 }
 
 QString resolveAbsoluteSaveDir(const WinePrefix& prefix,
@@ -3237,9 +3251,9 @@ bool OrganizerCore::beforeRun(
         const QString pluginsTargetDir =
             QDir(appDataLocal).filePath(dataDirName);
         const QString documentsDir =
-            resolvePrefixGameDocumentsDir(prefix, dataDirName);
+            resolvePrefixGameIniDir(prefix, managedGame(), dataDirName);
         log::info("Wine prefix paths: AppData/Local plugins dir='{}', "
-                  "Documents/My Games INI dir='{}'",
+                  "game INI dir='{}'",
                   pluginsTargetDir, documentsDir);
         const auto localSavesFeature = gameFeatures().gameFeature<LocalSavegames>();
         const QString absoluteSaveDir =
@@ -3336,7 +3350,7 @@ bool OrganizerCore::beforeRun(
 
         if (m_CurrentProfile->localSettingsEnabled()) {
           const QString targetIniBase =
-              resolvePrefixGameDocumentsDir(prefix, dataDirName);
+              resolvePrefixGameIniDir(prefix, managedGame(), dataDirName);
           int deployedIniCount = 0;
           for (const QString& iniFile : managedGame()->iniFiles()) {
             const QString sourceIni =
@@ -3345,6 +3359,13 @@ bool OrganizerCore::beforeRun(
                 QDir(targetIniBase).filePath(QFileInfo(iniFile).fileName());
             log::info("INI deploy target: '{}' -> '{}' (exists={})", sourceIni,
                       targetIni, QFileInfo::exists(sourceIni));
+            if (QFileInfo::exists(sourceIni) &&
+                !profileSettingsFileDeployable(sourceIni)) {
+              log::warn("Profile settings file '{}' is damaged; keeping the "
+                        "game's copy at '{}'",
+                        sourceIni, targetIni);
+              continue;
+            }
             if (QFileInfo::exists(sourceIni) &&
                 prefix.deployProfileIni(sourceIni, targetIni)) {
               ++deployedIniCount;
@@ -3416,9 +3437,10 @@ bool OrganizerCore::beforeRun(
           // Ensure the prefix INI points to __MO_Saves so the game reads
           // profile-specific saves, even when localSettingsEnabled() is off.
           const QStringList iniFiles = managedGame()->iniFiles();
-          if (!iniFiles.isEmpty()) {
+          // Only real INI files take these keys (#223).
+          if (!iniFiles.isEmpty() && acceptsLocalSavePathKeys(iniFiles.first())) {
             const QString prefixIni =
-                QDir(resolvePrefixGameDocumentsDir(prefix, dataDirName))
+                QDir(resolvePrefixGameIniDir(prefix, managedGame(), dataDirName))
                     .filePath(QFileInfo(iniFiles.first()).fileName());
             MOBase::WriteRegistryValue("General", "sLocalSavePath",
                                        "__MO_Saves\\", prefixIni);
@@ -3430,9 +3452,10 @@ bool OrganizerCore::beforeRun(
         } else {
           // Local saves disabled — restore default sLocalSavePath in prefix INI
           const QStringList iniFiles = managedGame()->iniFiles();
-          if (!iniFiles.isEmpty()) {
+          // Only real INI files take these keys (#223).
+          if (!iniFiles.isEmpty() && acceptsLocalSavePathKeys(iniFiles.first())) {
             const QString prefixIni =
-                QDir(resolvePrefixGameDocumentsDir(prefix, dataDirName))
+                QDir(resolvePrefixGameIniDir(prefix, managedGame(), dataDirName))
                     .filePath(QFileInfo(iniFiles.first()).fileName());
             MOBase::WriteRegistryValue("General", "sLocalSavePath",
                                        "Saves\\", prefixIni);
@@ -3531,9 +3554,10 @@ void OrganizerCore::afterRun(const QFileInfo& binary, int exitCode)
             prefix.undeployProfileSaves(absoluteSaveDir);
           }
           const QStringList iniFiles = managedGame()->iniFiles();
-          if (!iniFiles.isEmpty()) {
+          // Only real INI files take these keys (#223).
+          if (!iniFiles.isEmpty() && acceptsLocalSavePathKeys(iniFiles.first())) {
             const QString prefixIni =
-                QDir(resolvePrefixGameDocumentsDir(prefix, dataDirName))
+                QDir(resolvePrefixGameIniDir(prefix, managedGame(), dataDirName))
                     .filePath(QFileInfo(iniFiles.first()).fileName());
             MOBase::WriteRegistryValue("General", "sLocalSavePath",
                                        "Saves\\", prefixIni);
@@ -3544,7 +3568,7 @@ void OrganizerCore::afterRun(const QFileInfo& binary, int exitCode)
 
         if (m_CurrentProfile->localSettingsEnabled()) {
           const QString targetIniBase =
-              resolvePrefixGameDocumentsDir(prefix, dataDirName);
+              resolvePrefixGameIniDir(prefix, managedGame(), dataDirName);
           QList<QPair<QString, QString>> iniMappings;
           for (const QString& iniFile : managedGame()->iniFiles()) {
             const QString profileIni =

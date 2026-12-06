@@ -503,6 +503,28 @@ target_link_libraries(test_mount_path_utils PRIVATE
 add_test(NAME test_mount_path_utils COMMAND test_mount_path_utils)
 
 # ---------------------------------------------------------------------------
+# Prefix folder for game INI/settings files and the sLocalSavePath guard
+# ---------------------------------------------------------------------------
+add_executable(test_prefixinipaths EXCLUDE_FROM_ALL
+    test_prefixinipaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/prefixinipaths.cpp
+)
+set_target_properties(test_prefixinipaths PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_prefixinipaths PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_prefixinipaths PRIVATE
+    Qt6::Core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_prefixinipaths COMMAND test_prefixinipaths)
+
+# ---------------------------------------------------------------------------
 # Immutable runtime lookup/metadata index tests
 # ---------------------------------------------------------------------------
 add_executable(test_vfs_runtime_index EXCLUDE_FROM_ALL
@@ -1179,6 +1201,7 @@ add_custom_target(fluorine-tests
             test_vfs_file_ops
             test_shell_operations
             test_vfs_descriptor_cleanup test_vfs_inplace_writes test_mount_path_utils
+            test_prefixinipaths
             test_vfs_runtime_index
             test_gamebryo_save_compression
             test_game_save_migration test_gamepath
