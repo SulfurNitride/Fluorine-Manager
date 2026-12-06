@@ -175,7 +175,17 @@ EditExecutablesDialog::~EditExecutablesDialog() = default;
 int EditExecutablesDialog::exec()
 {
   GeometrySaver const gs(Settings::instance(), this);
-  return QDialog::exec();
+
+  // Keep the Advanced section open or closed as the user last left it (#225).
+  auto* advancedToggle = findChild<QToolButton*>("executableAdvancedToggle");
+  if (advancedToggle != nullptr) {
+    Settings::instance().widgets().restoreChecked(advancedToggle);
+  }
+  const int result = QDialog::exec();
+  if (advancedToggle != nullptr) {
+    Settings::instance().widgets().saveChecked(advancedToggle);
+  }
+  return result;
 }
 
 void EditExecutablesDialog::loadCustomOverwrites()
