@@ -28,6 +28,15 @@ Download the latest zip from the [releases](https://github.com/SulfurNitride/Flu
 
 You are able to run it with this command: `./fluorine-manager` or by double-clicking it.
 
+Or use the installer script, which downloads the latest Stable or Nightly build
+from GitHub, installs it to `~/.local/share/fluorine/bin` and adds a menu entry.
+Run it again at any time to update:
+
+```bash
+bash fluorine-installer.sh            # asks which channel
+bash fluorine-installer.sh --nightly  # or --stable; --help for all options
+```
+
 Before running Windows games or tools, open **Settings > Compatibility**, select
 a Proton version, and click **Set up now**. This creates the Wine prefix
 and installs the required Windows components.
