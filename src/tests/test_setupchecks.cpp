@@ -61,6 +61,47 @@ TEST(SetupCheckModel, MissingSelectionsAndFilesNeedAttention)
             SetupCheckState::NotRequired);
 }
 
+TEST(SetupCheckModel, RootBuilderProvidesAMissingGameFolderExecutable)
+{
+  // #229: with VFS Root Builder, SKSE lives in a mod's Root folder and is only
+  // copied into the game folder while the VFS is mounted.
+  QTemporaryDir temp;
+  ASSERT_TRUE(temp.isValid());
+  const QString game = temp.filePath(QStringLiteral("game"));
+  const QString lowRoot = temp.filePath(QStringLiteral("mods/Old SKSE/Root"));
+  const QString highRoot = temp.filePath(QStringLiteral("mods/SKSE/root"));
+  ASSERT_TRUE(QDir().mkpath(game));
+  ASSERT_TRUE(QDir().mkpath(lowRoot));
+  ASSERT_TRUE(QDir().mkpath(highRoot));
+  ASSERT_TRUE(writeFile(lowRoot + QStringLiteral("/skse64_loader.exe"), "MZold"));
+  ASSERT_TRUE(writeFile(highRoot + QStringLiteral("/SKSE64_Loader.exe"), "MZnew"));
+
+  SetupCheckInputs inputs = nativeInputs(game, game + QStringLiteral("/skse64_loader.exe"));
+  inputs.useProton = true;
+
+  // Root Builder off: the game folder is all there is.
+  EXPECT_EQ(rowFor(SetupCheckModel::evaluate(inputs), SetupCheckItem::Executable).state,
+            SetupCheckState::NeedsAttention);
+
+  // On: the highest-priority Root copy counts, matched case-insensitively.
+  inputs.rootBuilderFolders = {{QStringLiteral("'SKSE'"), highRoot},
+                               {QStringLiteral("'Old SKSE'"), lowRoot}};
+  const SetupCheckRow row =
+      rowFor(SetupCheckModel::evaluate(inputs), SetupCheckItem::Executable);
+  EXPECT_EQ(row.state, SetupCheckState::Passing);
+  EXPECT_TRUE(row.detail.contains(QStringLiteral("'SKSE'"))) << row.detail.toStdString();
+
+  // Files outside the game folder are never looked up in Root folders.
+  inputs.selectedExecutablePath = temp.filePath(QStringLiteral("elsewhere/skse64_loader.exe"));
+  EXPECT_EQ(rowFor(SetupCheckModel::evaluate(inputs), SetupCheckItem::Executable).state,
+            SetupCheckState::NeedsAttention);
+
+  // A file no Root folder has is still missing.
+  inputs.selectedExecutablePath = game + QStringLiteral("/missing.exe");
+  EXPECT_EQ(rowFor(SetupCheckModel::evaluate(inputs), SetupCheckItem::Executable).state,
+            SetupCheckState::NeedsAttention);
+}
+
 TEST(SetupCheckModel, DisplayNameDoesNotStandInForMissingExecutablePath)
 {
   QTemporaryDir temp;

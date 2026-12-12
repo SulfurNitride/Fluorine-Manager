@@ -13,6 +13,8 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <optional>
+
 namespace
 {
 QString itemName(SetupCheckItem item)
@@ -62,6 +64,55 @@ QString selectedExecutablePath(const SetupCheckInputs& inputs)
     path = QDir(inputs.gameFolderPath).filePath(path);
   }
   return QDir::cleanPath(path);
+}
+
+// The Root Builder copy of a missing game-folder file: `relative` matched
+// case-insensitively under each Root folder in priority order.
+struct RootBuilderMatch
+{
+  QString label;
+  QString path;
+};
+
+QString findCaseInsensitive(const QString& base, const QString& relative)
+{
+  QString current = base;
+  for (const QString& part : relative.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+    const QString exact = QDir(current).filePath(part);
+    if (QFileInfo::exists(exact)) {
+      current = exact;
+      continue;
+    }
+    QString found;
+    for (const QString& entry : QDir(current).entryList(
+             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System,
+             QDir::Name)) {
+      if (entry.compare(part, Qt::CaseInsensitive) == 0) {
+        found = QDir(current).filePath(entry);
+        break;
+      }
+    }
+    if (found.isEmpty()) return {};
+    current = found;
+  }
+  return current;
+}
+
+std::optional<RootBuilderMatch> rootBuilderCopy(const SetupCheckInputs& inputs,
+                                                const QString& executablePath)
+{
+  const QString game = QDir::cleanPath(inputs.gameFolderPath.trimmed());
+  if (inputs.rootBuilderFolders.isEmpty() || game.isEmpty()) return {};
+  const QString relative = QDir(game).relativeFilePath(executablePath);
+  if (relative.isEmpty() || relative.startsWith(QStringLiteral("..")) ||
+      QDir::isAbsolutePath(relative)) {
+    return {};
+  }
+  for (const auto& folder : inputs.rootBuilderFolders) {
+    const QString path = findCaseInsensitive(folder.path, relative);
+    if (!path.isEmpty()) return RootBuilderMatch{folder.label, path};
+  }
+  return {};
 }
 
 bool hasMzHeader(const QString& path)
@@ -156,7 +207,13 @@ QList<SetupCheckRow> SetupCheckModel::evaluate(const SetupCheckInputs& inputs)
                         QObject::tr("No executable file path is selected."),
                         SetupCheckAction::Executables));
   } else {
-    const QFileInfo executable(executablePath);
+    // A file Root Builder deploys at launch is checked where it really lives.
+    std::optional<RootBuilderMatch> rootBuilder;
+    if (!QFileInfo::exists(executablePath)) {
+      rootBuilder = rootBuilderCopy(inputs, executablePath);
+    }
+    const QString checkedPath = rootBuilder ? rootBuilder->path : executablePath;
+    const QFileInfo executable(checkedPath);
     if (!executable.exists()) {
       rows.append(makeRow(SetupCheckItem::Executable,
                           QObject::tr("Selected executable"),
@@ -177,7 +234,7 @@ QList<SetupCheckRow> SetupCheckModel::evaluate(const SetupCheckInputs& inputs)
                           QObject::tr("The selected file exists but is not readable."),
                           SetupCheckAction::Executables));
     } else if (inputs.useProton.has_value() && !*inputs.useProton &&
-               hasMzHeader(executablePath)) {
+               hasMzHeader(checkedPath)) {
       rows.append(makeRow(SetupCheckItem::Executable,
                           QObject::tr("Selected executable"),
                           SetupCheckState::NeedsAttention,
@@ -197,7 +254,11 @@ QList<SetupCheckRow> SetupCheckModel::evaluate(const SetupCheckInputs& inputs)
       rows.append(makeRow(SetupCheckItem::Executable,
                           QObject::tr("Selected executable"),
                           SetupCheckState::Passing,
-                          QObject::tr("The selected file exists and is readable.")));
+                          rootBuilder
+                              ? QObject::tr("The selected file is provided by VFS "
+                                            "Root Builder from %1 and is readable.")
+                                    .arg(rootBuilder->label)
+                              : QObject::tr("The selected file exists and is readable.")));
     }
   }
 

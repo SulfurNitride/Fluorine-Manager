@@ -35,10 +35,10 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include "modlistsortproxy.h"
 #include "plugincontainer.h"
 #include "problemcheckrunner.h"
+#include "setupchecks.h"
 #include "shared/fileregisterfwd.h"
 #include "systemtraymanager.h"
 
-struct SetupCheckInputs;
 class Executable;
 class WorkspaceFrame;
 class WorkspaceLayout;
@@ -217,6 +217,7 @@ private:
   void queueSelectedModUpdate();
   void updateSelectedMod();
   void openSelectedMod(bool conflicts);
+  QList<SetupCheckInputs::RootBuilderFolder> rootBuilderFolders() const;
   SetupCheckInputs setupCheckInputs();
   void showSetupChecks();
   void openSettings(const QString& section = {});

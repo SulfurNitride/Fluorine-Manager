@@ -2620,6 +2620,40 @@ void MainWindow::on_startButton_clicked()
       .run();
 }
 
+QList<SetupCheckInputs::RootBuilderFolder> MainWindow::rootBuilderFolders() const
+{
+  // Same sources and order as Root Builder's deployment: overwrite, then
+  // enabled mods from highest priority down, each by its Root folder
+  // (matched case-insensitively).
+  auto rootOf = [](const QString& modPath) -> QString {
+    const QDir mod(modPath);
+    for (const QString& entry : mod.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+      if (entry.compare(QStringLiteral("root"), Qt::CaseInsensitive) == 0) {
+        return mod.filePath(entry);
+      }
+    }
+    return {};
+  };
+
+  QList<SetupCheckInputs::RootBuilderFolder> folders;
+  if (const QString root = rootOf(m_OrganizerCore.overwritePath()); !root.isEmpty()) {
+    folders.append({tr("Overwrite"), root});
+  }
+  const auto profile = m_OrganizerCore.currentProfile();
+  if (profile == nullptr) return folders;
+  const auto& byPriority = profile->getAllIndexesByPriority();
+  for (auto it = byPriority.rbegin(); it != byPriority.rend(); ++it) {
+    const unsigned int index = it->second;
+    if (index >= ModInfo::getNumMods() || !profile->modEnabled(index)) continue;
+    const ModInfo::Ptr mod = ModInfo::getByIndex(index);
+    if (mod->isBackup() || mod->isOverwrite() || mod->isForeign()) continue;
+    if (const QString root = rootOf(mod->absolutePath()); !root.isEmpty()) {
+      folders.append({QStringLiteral("'%1'").arg(mod->name()), root});
+    }
+  }
+  return folders;
+}
+
 SetupCheckInputs MainWindow::setupCheckInputs()
 {
   SetupCheckInputs input;
@@ -2638,6 +2672,9 @@ SetupCheckInputs MainWindow::setupCheckInputs()
   if (input.useProton.value_or(false)) input.steamRuntimeAvailable = isSlrInstalled();
 
   const QSettings settings(settingsFile, QSettings::IniFormat);
+  if (settings.value(QStringLiteral("fluorine/vfs_root_builder"), true).toBool()) {
+    input.rootBuilderFolders = rootBuilderFolders();
+  }
   const auto configuredBackend = parseVfsBackend(
       settings.value(kVfsBackendSetting, QStringLiteral("fuse")).toString());
   input.backendRequired = game == nullptr || game->usesVFS();

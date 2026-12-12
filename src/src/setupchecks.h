@@ -59,6 +59,17 @@ struct SetupCheckInputs
 
   // The caller may provide its read-only managed SLR installation result.
   std::optional<bool> steamRuntimeAvailable;
+
+  // With VFS Root Builder on: each active mod's (and overwrite's) Root folder,
+  // highest priority first, labelled for display. Root Builder copies these into
+  // the game folder only while the VFS is mounted, so a selected executable in
+  // the game folder (e.g. skse64_loader.exe) may live only here.
+  struct RootBuilderFolder
+  {
+    QString label;
+    QString path;
+  };
+  QList<RootBuilderFolder> rootBuilderFolders;
 };
 
 struct SetupCheckRow
