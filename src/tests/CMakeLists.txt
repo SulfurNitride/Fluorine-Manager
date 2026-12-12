@@ -733,6 +733,7 @@ if(TARGET runner AND TARGET mobase)
 add_executable(test_python_module_switch EXCLUDE_FROM_ALL
     ${CMAKE_SOURCE_DIR}/libs/plugin_python/tests/runner/main.cpp
     ${CMAKE_SOURCE_DIR}/libs/plugin_python/tests/runner/test_module_switch.cpp
+    ${CMAKE_SOURCE_DIR}/libs/plugin_python/tests/runner/test_casefold.cpp
 )
 set_target_properties(test_python_module_switch PROPERTIES
     AUTOMOC OFF
@@ -1090,6 +1091,8 @@ add_test(NAME test_desktop_portable_policy
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_desktop_portable_policy.py)
 add_test(NAME test_executable_shortcut_surface
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_executable_shortcut_surface.py)
+add_test(NAME test_plugin_casefold
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_casefold.py)
 
 add_executable(test_logredaction EXCLUDE_FROM_ALL test_logredaction.cpp)
 set_target_properties(test_logredaction PROPERTIES

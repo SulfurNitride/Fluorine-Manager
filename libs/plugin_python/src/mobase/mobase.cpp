@@ -9,6 +9,8 @@
 
 #include "pybind11_all.h"
 
+#include <uibase/filesystemutilities.h>
+
 #include "wrappers/pyfiletree.h"
 #include "wrappers/wrappers.h"
 
@@ -53,6 +55,11 @@ PYBIND11_MODULE(mobase, m)
           py::arg("executable"));
     m.def("getIconForExecutable", wrap_for_filepath(&MOBase::iconForExecutable),
           py::arg("executable"));
+
+    // the on-disk spelling of a path, each component matched case-insensitively as
+    // on Windows; the cleaned path unchanged when nothing matches
+    m.def("resolvePathCaseInsensitive",
+          wrap_for_filepath(&MOBase::resolvePathCaseInsensitive), py::arg("path"));
 
     // typing stuff to be consistent with stubs and allow plugin developers to properly
     // type their code if they want

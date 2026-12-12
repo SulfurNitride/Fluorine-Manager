@@ -26,6 +26,7 @@
 #include <uibase/log.h>
 #include <uibase/utility.h>
 
+#include "casefold_source.h"
 #include "error.h"
 #include "pythonutils.h"
 
@@ -40,14 +41,15 @@ namespace mo2::python {
     class PythonRunner : public IPythonRunner {
 
     public:
-        PythonRunner()  = default;
-        ~PythonRunner() = default;
+        PythonRunner() = default;
+        ~PythonRunner() override;
 
         QList<QObject*> load(const QString& identifier) override;
         void unload(const QString& identifier) override;
 
         bool initialize(std::vector<std::filesystem::path> const& pythonPaths) override;
         void addDllSearchPath(std::filesystem::path const& dllPath) override;
+        void enableCaseInsensitivePaths(std::function<QStringList()> roots) override;
         bool isInitialized() const override;
 
     private:
@@ -72,7 +74,37 @@ namespace mo2::python {
         // list of python objects - this does not keep the objects alive, it simply used
         // to unload plugins
         std::unordered_map<QString, std::vector<py::handle>> m_PythonObjects;
+
+        // the roots callable this runner installed, to uninstall only its own
+        std::optional<py::object> m_CaseFoldRoots;
     };
+
+    PythonRunner::~PythonRunner()
+    {
+        // The roots callable may point at an organizer that is going away (an
+        // in-process instance switch); the next runner installs its own.
+        if (!m_CaseFoldRoots) {
+            return;
+        }
+        if (!Py_IsInitialized()) {
+            m_CaseFoldRoots->release();  // Nothing left to decref it with.
+            return;
+        }
+        py::gil_scoped_acquire lock;
+        try {
+            py::object roots{std::move(*m_CaseFoldRoots)};
+            m_CaseFoldRoots.reset();
+            py::module_ sys   = py::module_::import("sys");
+            py::object module = sys.attr("modules").attr("get")("fluorine_casefold");
+            if (!module.is_none()) {
+                module.attr("uninstall")(roots);
+            }
+        }
+        catch (const py::error_already_set& ex) {
+            MOBase::log::warn("python: failed to disable case-insensitive paths: {}",
+                              ex.what());
+        }
+    }
 
     std::unique_ptr<IPythonRunner> createPythonRunner()
     {
@@ -316,6 +348,31 @@ namespace mo2::python {
         // can be found.
         ensureFolderInPath(QString::fromStdString(absolute(dllPath).string()));
 #endif
+    }
+
+    void PythonRunner::enableCaseInsensitivePaths(std::function<QStringList()> roots)
+    {
+        py::gil_scoped_acquire lock;
+        try {
+            py::module_ sys   = py::module_::import("sys");
+            py::dict modules  = sys.attr("modules");
+            py::object module = modules.attr("get")("fluorine_casefold");
+            if (module.is_none()) {
+                module = py::module_::import("types").attr("ModuleType")(
+                    "fluorine_casefold");
+                py::exec(kCaseFoldModuleSource, module.attr("__dict__"));
+                modules["fluorine_casefold"] = module;
+            }
+            py::object provider = py::cpp_function(std::move(roots));
+            if (module.attr("install")(provider).cast<bool>()) {
+                m_CaseFoldRoots = std::move(provider);
+            }
+        }
+        catch (const py::error_already_set& ex) {
+            // Plugins still load; they just keep POSIX case sensitivity.
+            MOBase::log::error("python: failed to enable case-insensitive paths: {}",
+                               ex.what());
+        }
     }
 
     void PythonRunner::ensureFolderInPath(QString folder)

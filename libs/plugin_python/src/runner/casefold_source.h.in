@@ -1,0 +1,6 @@
+#pragma once
+
+// Generated from fluorine_casefold.py by CMake; edit that file instead.
+namespace mo2::python {
+    inline constexpr const char* kCaseFoldModuleSource = R"PYSRC(@CASEFOLD_SOURCE@)PYSRC";
+}

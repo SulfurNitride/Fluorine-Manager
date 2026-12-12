@@ -35,6 +35,8 @@ along with python proxy plugin.  If not, see <http://www.gnu.org/licenses/>.
 #include <QWidget>
 #include <QtPlugin>
 
+#include <uibase/imoinfo.h>
+#include <uibase/iplugingame.h>
 #include <uibase/log.h>
 #include <uibase/utility.h>
 #include <uibase/versioninfo.h>
@@ -67,6 +69,31 @@ fs::path getPluginFolder()
     return fs::path(info.dli_fname).parent_path();
 #endif
 }
+
+#ifndef _WIN32
+namespace
+{
+// Where Python plugins get Windows-like case-insensitive file access: the
+// folders they read and write as mod data. Read on each lookup that misses, so
+// it follows the managed game and profile as they change.
+QStringList caseInsensitiveRoots(const IOrganizer* organizer)
+{
+  QStringList roots{organizer->modsPath(), organizer->overwritePath(),
+                    organizer->profilePath(), organizer->downloadsPath()};
+  if (const IPluginGame* game = organizer->managedGame()) {
+    for (const QDir& dir : {game->gameDirectory(), game->dataDirectory(),
+                            game->documentsDirectory(), game->savesDirectory()}) {
+      // A default QDir is ".", which would scope the process's working folder.
+      if (!dir.path().isEmpty() && dir.path() != QStringLiteral(".")) {
+        roots.append(dir.absolutePath());
+      }
+    }
+  }
+  roots.removeAll(QString());
+  return roots;
+}
+}  // namespace
+#endif
 
 ProxyPython::ProxyPython()
     : m_MOInfo{nullptr}, m_RunnerLib{nullptr}, m_Runner{nullptr},
@@ -233,6 +260,10 @@ bool ProxyPython::init(IOrganizer* moInfo)
         m_Runner->addDllSearchPath(pluginDataRoot / "dlls");
 #else
         m_Runner->addDllSearchPath(pluginDataRoot / "libs");
+        if (m_MOInfo) {
+            m_Runner->enableCaseInsensitivePaths(
+                [organizer = m_MOInfo] { return caseInsensitiveRoots(organizer); });
+        }
 #endif
     }
 
