@@ -65,9 +65,6 @@ cmake -S . -B build -G Ninja \
 
 # CLF3 is downloaded and updated by Fluorine at installation time.
 
-# X3DAudio1_7.dll audio copy guard; its scanner tests run here.
-bash /src/docker/x3daudio-guard/build.sh /src/build/x3daudio-guard
-
 if [ "${BUILD_MODE:-tarball}" = "test" ]; then
     if [ -n "${BUILD_JOBS:-}" ]; then
         cmake --build build --target organizer fluorine-tests --parallel "${BUILD_JOBS}"
@@ -139,27 +136,6 @@ fi
 cp -f "${RUNDIR}/ModOrganizer" "${OUT_DIR}/ModOrganizer-core"
 [ -f "${RUNDIR}/README-PORTABLE.txt" ] && cp -f "${RUNDIR}/README-PORTABLE.txt" "${OUT_DIR}/"
 [ -f "/src/src/fluorine-manager" ] && cp -f "/src/src/fluorine-manager" "${OUT_DIR}/"
-
-# X3DAudio1_7.dll audio copy guard, installed into prefixes over Microsoft's
-# X3DAudio (which it forwards to) after DXSETUP and on every launch.
-for audio_guard_dir in "${OUT_DIR}/audio-guard" "${RUNDIR}/audio-guard"; do
-    rm -rf "${audio_guard_dir}"
-    mkdir -p "${audio_guard_dir}"
-    cp -f /src/build/x3daudio-guard/x3daudio1_7.dll \
-        /src/build/x3daudio-guard/x3daudio1_7.dll.sha256 "${audio_guard_dir}/"
-done
-
-# Optional Fallout 4 1.10.163 tools. Keep installation into a game explicit;
-# only the audio guard above is managed automatically by Fluorine.
-FO4_TOOLS_SOURCE=/src/docker/fo4-audio-guard
-FO4_TOOLS_BUILD=/src/build/fo4-audio-guard
-FO4_TOOLS_OUT="${OUT_DIR}/tools/fo4-audio-guard"
-bash "${FO4_TOOLS_SOURCE}/build.sh" "${FO4_TOOLS_BUILD}"
-mkdir -p "${FO4_TOOLS_OUT}"
-cp -f "${FO4_TOOLS_BUILD}/FluorineAudioGuard.dll" "${FO4_TOOLS_OUT}/"
-cp -f "${FO4_TOOLS_SOURCE}/README.md" \
-    "${FO4_TOOLS_SOURCE}/index-sources.py" \
-    "${FO4_TOOLS_SOURCE}/repair-ba2-audio.py" "${FO4_TOOLS_OUT}/"
 
 # wrestool/icotool no longer needed — icon extraction is built into the C++ PE parser
 

@@ -102,7 +102,7 @@ private:
   bool stepD3DCompiler47();
   bool stepDirectXRuntime();
   bool migrateLegacyRunner();
-  bool installAudioGuardStep();
+  bool stepRedistDlls(const QString& redistPath);
   bool stepVisualCppRuntimes();
   bool stepDotNetRuntimes();
   bool stepDotNetInstall(const QString& url, const QString& name,

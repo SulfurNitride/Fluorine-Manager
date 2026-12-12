@@ -904,21 +904,32 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     MOBase::log::warn(
         "This prefix still uses the bundled FAudio audio runtime from an older "
         "Fluorine version, which is no longer supported. Recreate the prefix "
-        "(Settings > Proton > Recreate Prefix) to use Microsoft's XAudio and "
-        "Fluorine's audio crash guard.");
+        "(Settings > Proton > Recreate Prefix) to use Microsoft's XAudio.");
   } else {
-    // Keep the X3DAudio audio copy guard in place; DXSETUP or a manual repair
-    // can replace it. Never block a launch on it.
-    bool audioChanged = false;
-    QString audioSkipped, audioError;
-    if (!installAudioGuard(m_prefixPath,
-                           QCoreApplication::applicationDirPath() + "/audio-guard",
-                           audioChanged, audioSkipped, audioError)) {
-      MOBase::log::error("Audio crash guard not installed: {}", audioError);
-    } else if (!audioSkipped.isEmpty()) {
-      MOBase::log::warn("Audio crash guard not installed: {}", audioSkipped);
-    } else if (audioChanged) {
-      MOBase::log::info("Installed the audio crash guard (x3daudio1_7.dll) into the prefix");
+    // 0.4.1 nightlies wrapped X3DAudio1_7.dll in an audio guard. A prefix
+    // whose forwarding target was itself a guard hung every game that imports
+    // X3DAudio in Wine's loader. Go back to Microsoft's DLLs exactly as
+    // winetricks xact/xact_x64 install them. Never block a launch on it.
+    bool removedGuard = false;
+    QString audioError;
+    if (!removeAudioGuard(m_prefixPath, removedGuard, audioError)) {
+      MOBase::log::error("Could not remove the old audio guard: {}", audioError);
+    } else if (removedGuard) {
+      const QString workDir = fluorineDataDir() + "/tmp/xact";
+      const bool restored = extractRedistDlls(
+          fluorineDataDir() + "/bin/cabextract",
+          fluorineDataDir() + "/cache/directx9/directx_Jun2010_redist.exe", m_prefixPath,
+          workDir, winetricksXactComponents(), audioError);
+      QDir(workDir).removeRecursively();
+      if (restored) {
+        MOBase::log::info("Removed the old audio guard and restored Microsoft's "
+                          "XACT/X3DAudio DLLs in the prefix");
+      } else {
+        MOBase::log::warn("Removed the old audio guard, but could not restore "
+                          "Microsoft's X3DAudio ({}); Wine's builtin is used until "
+                          "the prefix is set up again",
+                          audioError);
+      }
     }
   }
 
@@ -1050,8 +1061,6 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
   if (!m_prefixPath.isEmpty()) {
     env.insert("WINEPREFIX", m_prefixPath);
   }
-  // Where the audio crash guard writes its reports.
-  env.insert("FLUORINE_AUDIO_LOG_DIR", fluorineDataDir() + "/logs/audio");
 
   const QString compatDataPath = compatDataPathFromPrefix(m_prefixPath);
   if (!compatDataPath.isEmpty()) {

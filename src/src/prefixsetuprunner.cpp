@@ -181,8 +181,8 @@ static const char* D3DCOMPILER_47_64_URL =
 static const char* D3DCOMPILER_47_64_SHA256 =
     "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3";
 
-// DirectX End-User Runtimes (June 2010). The contained DXSETUP installs the
-// complete legacy side-by-side runtime, including both x86 and x64 XACT/XAudio.
+// DirectX End-User Runtimes (June 2010). Like winetricks, Fluorine pulls the
+// d3dx/d3dcompiler/XACT DLLs straight out of its cabinets; DXSETUP is not run.
 static const QStringList DIRECTX_JUN2010_URLS = {
     // Current link exposed by Microsoft's official Download Center (id=8109).
     QStringLiteral(
@@ -1490,46 +1490,7 @@ bool PrefixSetupRunner::stepDirectXRuntime()
   if (!ensureDirectXRedist(redistPath))
     return false;
 
-  // Steam's Common Redistributable invokes the DXSETUP executable inside the
-  // outer redist. Extract the complete payload, then run the same silent setup
-  // so its version checks, registration, and x86/x64 component selection all
-  // remain Microsoft's responsibility.
-  const QString setupDir = fluorineTmpDir() + "/directx_Jun2010_setup";
-  QDir(setupDir).removeRecursively();
-  if (!QDir().mkpath(setupDir)) {
-    currentStep().errorMessage = "Failed to create DirectX setup directory";
-    return false;
-  }
-
-  emit logMessage("Extracting DirectX June 2010 setup...");
-  const QString cabextractBin = fluorineBinDir() + "/cabextract";
-  int rc = runHostProcess(cabextractBin, {"-q", "-d", setupDir, redistPath});
-  const QString dxsetupPath = setupDir + "/DXSETUP.exe";
-  if (rc != 0 || !QFileInfo::exists(dxsetupPath)) {
-    currentStep().errorMessage =
-        QStringLiteral("DirectX redistributable extraction failed (exit code %1)").arg(rc);
-    QDir(setupDir).removeRecursively();
-    return false;
-  }
-
-  emit logMessage("Running DXSETUP.exe /silent (x86 and x64 runtimes)...");
-  QMap<QString, QString> env = baseWineEnv();
-  env["WINEDLLOVERRIDES"] = makeDllOverrideEnv(
-      "mshtml=d", DIRECTX_NATIVE_DLLS, DIRECTX_NATIVE_BUILTIN_DLLS);
-  env["PROTON_USE_XALIA"] = "0";
-
-  rc = runProcess(m_wineBin, {dxsetupPath, "/silent"}, env);
-  QDir(setupDir).removeRecursively();
-  if (!isMicrosoftInstallerSuccess(rc)) {
-    currentStep().errorMessage =
-        QStringLiteral("DXSETUP.exe failed (%1)").arg(describeInstallerExitCode(rc));
-    return false;
-  } else if (rc != 0) {
-    emit logMessage(QStringLiteral("DXSETUP.exe returned nonfatal exit code %1").arg(rc));
-  }
-
-  emit logMessage("DirectX June 2010 runtimes installed (x86 and x64)");
-  return migrateLegacyRunner() && installAudioGuardStep();
+  return migrateLegacyRunner() && stepRedistDlls(redistPath);
 }
 
 bool PrefixSetupRunner::migrateLegacyRunner()
@@ -1560,18 +1521,59 @@ bool PrefixSetupRunner::migrateLegacyRunner()
   return true;
 }
 
-bool PrefixSetupRunner::installAudioGuardStep()
+bool PrefixSetupRunner::stepRedistDlls(const QString& redistPath)
 {
-  // Wraps Microsoft's X3DAudio1_7.dll, which DXSETUP just installed.
-  bool changed = false;
-  QString skipped;
-  if (!installAudioGuard(m_prefixPath,
-                         QDir(QCoreApplication::applicationDirPath()).filePath("audio-guard"),
-                         changed, skipped, currentStep().errorMessage))
+  // Exactly winetricks' d3dx9, d3dx10, d3dx11_42, d3dx11_43, d3dcompiler_42,
+  // d3dcompiler_43, xact and xact_x64: each DLL is pulled straight out of the
+  // redist's cabinets with cabextract (x86 into syswow64, x64 into system32),
+  // the overrides were applied above, and the XACT engines and XAudio2 are
+  // registered with regsvr32. DXSETUP is never run.
+  emit logMessage("Extracting d3dx9, d3dx10, d3dx11, d3dcompiler_42/43 and XACT "
+                  "from the DirectX June 2010 redist (like winetricks)...");
+
+  bool removedGuard = false;
+  if (!removeAudioGuard(m_prefixPath, removedGuard, currentStep().errorMessage))
     return false;
-  emit logMessage(skipped.isEmpty()
-                      ? QStringLiteral("Audio crash guard installed (x3daudio1_7.dll)")
-                      : QStringLiteral("Audio crash guard not installed: %1").arg(skipped));
+  if (removedGuard)
+    emit logMessage("Removed the old Fluorine audio guard (x3daudio1_7.dll)");
+
+  const QString workDir = fluorineTmpDir() + "/directx_Jun2010";
+  QStringList installed64, installed32;
+  const bool extracted = extractRedistDlls(
+      fluorineBinDir() + "/cabextract", redistPath, m_prefixPath, workDir,
+      winetricksDirectXComponents(), currentStep().errorMessage, &installed64,
+      &installed32, [this](const QString& program, const QStringList& args) {
+        return runHostProcess(program, args);
+      });
+  QDir(workDir).removeRecursively();
+  if (!extracted)
+    return false;
+  emit logMessage(QStringLiteral("Installed %1 x64 and %2 x86 DirectX DLLs")
+                      .arg(installed64.size())
+                      .arg(installed32.size()));
+
+  QMap<QString, QString> env = baseWineEnv();
+  env["WINEDLLOVERRIDES"] = makeDllOverrideEnv(
+      "mshtml=d", DIRECTX_NATIVE_DLLS, DIRECTX_NATIVE_BUILTIN_DLLS);
+  env["PROTON_USE_XALIA"] = "0";
+  const struct {
+    const char* regsvr;
+    const QStringList& installed;
+  } passes[] = {{"C:\\windows\\syswow64\\regsvr32.exe", installed32},
+                {"C:\\windows\\system32\\regsvr32.exe", installed64}};
+  for (const auto& pass : passes) {
+    const QStringList dlls = xactDllsToRegister(pass.installed);
+    if (dlls.isEmpty()) continue;
+    emit logMessage(QStringLiteral("Registering %1 XACT/XAudio2 DLLs...").arg(dlls.size()));
+    const int rc = runProcess(m_wineBin, QStringList{QString::fromLatin1(pass.regsvr), "/S"} + dlls, env);
+    if (rc != 0) {
+      currentStep().errorMessage =
+          QStringLiteral("%1 failed with exit code %2").arg(QString::fromLatin1(pass.regsvr)).arg(rc);
+      return false;
+    }
+  }
+
+  emit logMessage("DirectX June 2010 DLLs installed (x86 and x64)");
   return true;
 }
 

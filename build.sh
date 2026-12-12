@@ -107,8 +107,3 @@ echo "Build outputs:"
 ls -ldh build/fluorine-manager build/fluorine-manager.bin 2>/dev/null || echo "  (none found)"
 echo "Staging: build/staging/"
 
-if [[ "${REQUESTED_MODE}" =~ ^(tarball|installer|all)$ ]]; then
-    (cd build/staging/audio-guard && sha256sum -c x3daudio1_7.dll.sha256 >/dev/null)
-    echo "Audio guard x3daudio1_7.dll verified."
-fi
-
