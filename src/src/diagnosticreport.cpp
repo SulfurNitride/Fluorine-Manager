@@ -46,7 +46,6 @@ QString backendText(DiagnosticReportBackend backend)
   switch (backend) {
   case DiagnosticReportBackend::Unknown: return {};
   case DiagnosticReportBackend::Fuse: return QObject::tr("FUSE");
-  case DiagnosticReportBackend::Usvfs: return QObject::tr("USVFS");
   case DiagnosticReportBackend::GameManaged:
     return QObject::tr("Managed by the game");
   }

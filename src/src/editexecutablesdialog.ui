@@ -637,7 +637,7 @@
                  <item>
                   <widget class="QLabel" name="profileOptionsHint">
                    <property name="text">
-                    <string>Output destination and DLL loading are stored in the current profile.</string>
+                    <string>Output destination is stored in the current profile.</string>
                    </property>
                    <property name="wordWrap">
                     <bool>true</bool>
@@ -652,7 +652,7 @@
                       <string>Force load libraries</string>
                      </property>
                      <property name="toolTip">
-                      <string>Load configured DLLs into Windows processes through USVFS. This does not apply to FUSE or native Linux programs.</string>
+                      <string>Load configured DLLs into Windows processes.</string>
                      </property>
                     </widget>
                    </item>
@@ -684,7 +684,7 @@
                  <item>
                   <widget class="QLabel" name="librarySupportHint">
                    <property name="text">
-                    <string>Configured DLLs can be loaded into Windows processes when using USVFS.</string>
+                    <string>Configured DLLs are not loaded by Fluorine.</string>
                    </property>
                    <property name="wordWrap">
                     <bool>true</bool>

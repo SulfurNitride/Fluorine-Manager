@@ -14,11 +14,6 @@ CMAKE_EXTRA_ARGS=()
 # absent source is still downloaded during the initial population step.
 CMAKE_EXTRA_ARGS+=("-DFETCHCONTENT_UPDATES_DISCONNECTED=ON")
 CMAKE_EXTRA_ARGS+=("-DMO2_ENABLE_WEBENGINE=ON")
-# Always set the runtime directory explicitly. CMake caches this PATH, so
-# omitting it after an experimental build would silently repackage that prior
-# candidate during a normal reference restore.
-CMAKE_EXTRA_ARGS+=(
-    "-DFLUORINE_USVFS_RUNTIME_DIR=${FLUORINE_USVFS_RUNTIME_DIR:-/opt/fluorine-usvfs}")
 if [ "${BUILD_MODE:-tarball}" = "test" ]; then
     CMAKE_EXTRA_ARGS+=("-DBUILD_TESTING=OFF" "-DBUILD_FLUORINE_TESTING=ON"
         "-DBUILD_PLUGIN_PYTHON_TESTS=ON")
@@ -144,23 +139,6 @@ fi
 cp -f "${RUNDIR}/ModOrganizer" "${OUT_DIR}/ModOrganizer-core"
 [ -f "${RUNDIR}/README-PORTABLE.txt" ] && cp -f "${RUNDIR}/README-PORTABLE.txt" "${OUT_DIR}/"
 [ -f "/src/src/fluorine-manager" ] && cp -f "/src/src/fluorine-manager" "${OUT_DIR}/"
-
-# Wine-side USVFS controller and pinned x64/x86 injection runtime.
-if [ -f "${RUNDIR}/usvfs/fluorine-usvfs-launcher.exe" ]; then
-    cp -a "${RUNDIR}/usvfs" "${OUT_DIR}/usvfs"
-    if [ -n "${FLUORINE_USVFS_PROVENANCE:-}" ]; then
-        if [ ! -f "${FLUORINE_USVFS_PROVENANCE}" ]; then
-            echo "ERROR: USVFS provenance file is missing: ${FLUORINE_USVFS_PROVENANCE}"
-            exit 1
-        fi
-        cp -f "${FLUORINE_USVFS_PROVENANCE}" \
-            "${OUT_DIR}/usvfs/fluorine-candidate-build.txt"
-    fi
-    cp -f /opt/fluorine-usvfs/LICENSE "${OUT_DIR}/licenses/usvfs-GPL-3.0.txt"
-else
-    echo "ERROR: Wine-side USVFS runtime was not built"
-    exit 1
-fi
 
 # X3DAudio1_7.dll audio copy guard, installed into prefixes over Microsoft's
 # X3DAudio (which it forwards to) after DXSETUP and on every launch.

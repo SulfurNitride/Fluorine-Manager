@@ -16,7 +16,7 @@ body:
     id: environment
     attributes:
       label: Game and system
-      description: Game, Linux distribution, backend (FUSE or USVFS), CPU, RAM, storage type and filesystem. Mention network drives, external drives or symlinks if used.
+      description: Game, Linux distribution, CPU, RAM, storage type and filesystem. Mention network drives, external drives or symlinks if used.
     validations:
       required: true
   - type: textarea

@@ -12,7 +12,7 @@
 #include "nxmaccessmanager.h"
 #include "protonlauncher.h"
 #include "settings.h"
-#include "vfsbackend.h"
+#include <uibase/utility.h>
 
 #include <QDateTime>
 #include <QDesktopServices>
@@ -1336,7 +1336,7 @@ void CuratedGuideInstaller::assistedTool(const CuratedGuideAction& action)
   const bool windowsTool = !QFileInfo(executable).isDir()
                            && QFileInfo(executable).suffix().compare(
                                   "exe", Qt::CaseInsensitive) == 0;
-  const QString displayOutput = windowsTool ? toWinePath(output) : output;
+  const QString displayOutput = windowsTool ? MOBase::toWinePath(output) : output;
   QString gamePath;
   if (windowsTool) {
     QString nativeGamePath = m_state.options.value("managedGamePath").toString();
@@ -1344,7 +1344,7 @@ void CuratedGuideInstaller::assistedTool(const CuratedGuideAction& action)
         action.parameters.value("gamePathSubdir").toString();
     if (!gamePathSubdir.isEmpty())
       nativeGamePath = QDir(nativeGamePath).filePath(gamePathSubdir);
-    gamePath = toWinePath(nativeGamePath);
+    gamePath = MOBase::toWinePath(nativeGamePath);
   }
   emit assistedActionRequired(action.id, action.name,
                               instructions,

@@ -6,7 +6,6 @@
 #include "instancemanager.h"
 #include "iuserinterface.h"
 #include "organizercore.h"
-#include "vfsbackend.h"
 #include "steamcloudsync.h"
 
 #include <iplugingame.h>
@@ -527,37 +526,16 @@ std::optional<ProcessRunner::Results> ProcessRunner::runBinary()
     m_lockReason = UILocker::LockUI;
   }
 
-  // FUSE makes an executable stored under mods/ visible at its virtual game
-  // path before adjustForVirtualized runs. USVFS is installed by the Windows
-  // helper later, so its request must contain that virtual target from the
-  // outset.
-  const QSettings instanceIni(settings.filename(), QSettings::IniFormat);
-  const bool preparingUsvfs = useUsvfsForLaunch(
-      parseVfsBackend(
-          instanceIni.value(kVfsBackendSetting, QStringLiteral("fuse"))
-              .toString()),
-      m_sp.useProton, game == nullptr || game->usesVFS());
-  if (preparingUsvfs && game != nullptr) {
-    adjustForVirtualized(game, m_sp, settings);
-  }
-
   // saves profile, sets up the VFS, notifies plugins, etc.; can return false
   // if a plugin doesn't want the program to run.
   if (!m_core.beforeRun(m_sp.binary, m_sp.currentDirectory, m_sp.arguments,
                         m_profileName, m_customOverwrite, m_forcedLibraries,
-                        m_sp.useProton, &m_sp.usvfsRequestPath,
-                        &m_sp.saveBindMountSource, &m_sp.saveBindMountTarget,
-                        &m_sp.usvfsLogPath)) {
+                        m_sp.useProton, &m_sp.saveBindMountSource,
+                        &m_sp.saveBindMountTarget)) {
     return Error;
   }
 
-  const auto abortPreparedLaunch = [this]() {
-    if (!m_sp.usvfsRequestPath.isEmpty()) {
-      QFile::remove(m_sp.usvfsRequestPath);
-      m_sp.usvfsRequestPath.clear();
-    }
-    m_core.unmountVFS();
-  };
+  const auto abortPreparedLaunch = [this]() { m_core.unmountVFS(); };
 
   m_sp.gameDirectory = game->gameDirectory();
   m_sp.gameLocale.clear();
@@ -603,9 +581,7 @@ std::optional<ProcessRunner::Results> ProcessRunner::runBinary()
 
   // if the executable is inside the mods folder another instance of
   // ModOrganizer is spawned instead to launch it
-  if (!preparingUsvfs) {
-    adjustForVirtualized(game, m_sp, settings);
-  }
+  adjustForVirtualized(game, m_sp, settings);
 
   if (m_cloudSync && !m_cloudSync->markLaunching()) {
     abortPreparedLaunch();
@@ -614,8 +590,7 @@ std::optional<ProcessRunner::Results> ProcessRunner::runBinary()
   m_process = startBinary(parent, m_sp);
 
   if (!m_process) {
-    // beforeRun may have deployed Root Builder files for the Wine-side USVFS
-    // helper. Use the normal VFS teardown path when process creation fails.
+    // Use the normal VFS teardown path when process creation fails.
     abortPreparedLaunch();
     return Error;
   }
@@ -685,12 +660,6 @@ ProcessRunner::Results ProcessRunner::postRun()
 
   const QStringList expectedExecutables = m_attachedExpectedExecutables
       ? *m_attachedExpectedExecutables : expectedExecutablesForTracking();
-  const bool usingUsvfsHelper = !m_sp.usvfsRequestPath.isEmpty();
-
-  if (usingUsvfsHelper) {
-    log::debug("process runner: using {} as the USVFS lifetime anchor",
-               kUsvfsLauncherExecutable);
-  }
 
   if (!mustWait) {
     if (m_lockReason == UILocker::NoReason) {
@@ -828,9 +797,7 @@ env::NativeProcess ProcessRunner::takeProcess()
 
 QStringList ProcessRunner::expectedExecutablesForTracking() const
 {
-  return processTrackingExecutables(
-      buildExpectedExecutables(m_sp.binary, m_sp.arguments),
-      !m_sp.usvfsRequestPath.isEmpty());
+  return buildExpectedExecutables(m_sp.binary, m_sp.arguments);
 }
 
 void ProcessRunner::withLock(std::function<void(UILocker::Session&)> f)

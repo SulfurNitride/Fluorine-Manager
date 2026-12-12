@@ -211,12 +211,10 @@ target_link_libraries(test_curatedguide PRIVATE
 add_test(NAME test_curatedguide COMMAND test_curatedguide)
 
 # ---------------------------------------------------------------------------
-# Per-instance FUSE/USVFS selection and Wine launch-request serialization
+# FUSE mount options and /etc/fuse.conf permission setup
 # ---------------------------------------------------------------------------
 add_executable(test_vfs_backend EXCLUDE_FROM_ALL
     test_vfs_backend.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/vfsbackend.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/usvfsrequest.cpp
 )
 set_target_properties(test_vfs_backend PROPERTIES
     AUTOMOC OFF
@@ -629,7 +627,6 @@ add_test(NAME test_vfs_index COMMAND test_vfs_index)
 # ---------------------------------------------------------------------------
 add_executable(test_vfs_catalog EXCLUDE_FROM_ALL
     test_vfs_catalog.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/usvfssnapshot.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/vfscatalog.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/vfstree.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/permissionrepair.cpp
@@ -887,8 +884,7 @@ add_executable(test_launch_environment EXCLUDE_FROM_ALL
     ${CMAKE_SOURCE_DIR}/src/src/processlifetime.cpp
     ${CMAKE_SOURCE_DIR}/src/src/audioruntime.cpp
     ${CMAKE_SOURCE_DIR}/src/src/protonlauncher.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/launchenvironment.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/vfsbackend.cpp)
+    ${CMAKE_SOURCE_DIR}/src/src/launchenvironment.cpp)
 find_package(Boost CONFIG REQUIRED COMPONENTS program_options)
 set_target_properties(test_launch_environment PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
 target_include_directories(test_launch_environment PRIVATE ${CMAKE_SOURCE_DIR}/src/src)
@@ -1416,7 +1412,6 @@ add_dependencies(fluorine-tests management_smoke_probe)
 # assertions or part of the shipped application.
 add_executable(benchmark_vfs_cache_reuse EXCLUDE_FROM_ALL
     benchmark_vfs_cache_reuse.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/usvfssnapshot.cpp
     ${CMAKE_SOURCE_DIR}/src/src/fluorinepaths.cpp
     ${CMAKE_SOURCE_DIR}/src/src/fluorineconfig.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/vfscatalog.cpp

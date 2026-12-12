@@ -20,8 +20,8 @@ to finish installing the Windows components before launching a game or tool.
 FUSE mounts are accessible only to the mounting user by default; no change to
 `/etc/fuse.conf` is needed. To share an instance's mounts with other users
 (including root), enable **Settings > Compatibility > Advanced > Allow other users to
-access FUSE mounts (allow_other)**. This takes effect on the next FUSE mount,
-enforces file permissions, and does not affect USVFS launches.
+access FUSE mounts (allow_other)**. This takes effect on the next FUSE mount
+and enforces file permissions.
 
 If `user_allow_other` is missing, enabling the checkbox offers to add it to
 `/etc/fuse.conf` through your desktop's administrator authentication dialog.

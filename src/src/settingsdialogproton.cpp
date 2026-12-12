@@ -7,7 +7,6 @@
 #include "vfs/fusepassthrough.h"
 #include "prefixsetupdialog.h"
 #include "ui_settingsdialog.h"
-#include "vfsbackend.h"
 
 #include <algorithm>
 #include <QtConcurrent/QtConcurrentRun>
@@ -88,11 +87,6 @@ ProtonSettingsTab::ProtonSettingsTab(Settings& s, SettingsDialog& d)
   QObject::connect(ui->useSteamShaderCacheCheckBox, &QCheckBox::toggled,
                    ui->recordSteamPipelinesCheckBox, &QWidget::setEnabled);
 
-  ui->vfsBackendComboBox->addItem(tr("FUSE (default)"),
-                                  vfsBackendSettingValue(VfsBackend::Fuse));
-  ui->vfsBackendComboBox->addItem(
-      tr("USVFS for Wine/Proton (experimental)"),
-      vfsBackendSettingValue(VfsBackend::Usvfs));
   const QSettings instanceSettings(settings().filename(), QSettings::IniFormat);
   ui->fuseAllowOtherCheckBox->setChecked(
       instanceSettings.value(kFuseAllowOtherSetting, false).toBool());
@@ -108,16 +102,6 @@ ProtonSettingsTab::ProtonSettingsTab(Settings& s, SettingsDialog& d)
       instanceSettings.value(kFusePassthroughSetting, false).toBool());
   QObject::connect(ui->fusePassthroughCheckBox, &QCheckBox::clicked, this,
                    &ProtonSettingsTab::onFusePassthroughClicked);
-  const QString configuredBackend =
-      instanceSettings.value(kVfsBackendSetting, QStringLiteral("fuse"))
-          .toString();
-  const int backendIndex = ui->vfsBackendComboBox->findData(
-      vfsBackendSettingValue(parseVfsBackend(configuredBackend)));
-  ui->vfsBackendComboBox->setCurrentIndex(std::max(0, backendIndex));
-  ui->usvfsExactQueryExhaustionCheckBox->setChecked(
-      instanceSettings.value(kUsvfsExactQueryExhaustionSetting, false).toBool());
-  ui->usvfsSharedContextCheckBox->setChecked(
-      instanceSettings.value(kUsvfsSharedContextSetting, false).toBool());
 
   ui->linkSteamSaveDataCheckBox->setChecked(
       QSettings().value(kLinkSteamSaveDataSetting, true).toBool());
@@ -200,12 +184,6 @@ void ProtonSettingsTab::update()
                             ui->fuseIoUringCheckBox->isChecked());
   instanceSettings.setValue(kFusePassthroughSetting,
                             ui->fusePassthroughCheckBox->isChecked());
-  instanceSettings.setValue(kVfsBackendSetting,
-                            ui->vfsBackendComboBox->currentData().toString());
-  instanceSettings.setValue(kUsvfsExactQueryExhaustionSetting,
-                            ui->usvfsExactQueryExhaustionCheckBox->isChecked());
-  instanceSettings.setValue(kUsvfsSharedContextSetting,
-                            ui->usvfsSharedContextCheckBox->isChecked());
 }
 
 void ProtonSettingsTab::onFuseAllowOtherClicked(bool checked)

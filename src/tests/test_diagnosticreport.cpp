@@ -19,7 +19,7 @@ TEST(DiagnosticReport, IncludesSuppliedSafeBuildLaunchAndPreparationDetails)
   context.version = QStringLiteral("0.4.2");
   context.channel = QStringLiteral("nightly");
   context.commit = QStringLiteral("abcdef012345");
-  context.effective_backend = DiagnosticReportBackend::Usvfs;
+  context.effective_backend = DiagnosticReportBackend::Fuse;
   context.launch_mode = DiagnosticReportLaunchMode::Proton;
   context.proton_launcher = DiagnosticReportAvailability::Available;
   context.wine_prefix = DiagnosticReportAvailability::Available;
@@ -41,7 +41,7 @@ TEST(DiagnosticReport, IncludesSuppliedSafeBuildLaunchAndPreparationDetails)
   EXPECT_NE(report.indexOf(QStringLiteral("Channel: nightly")), -1);
   EXPECT_NE(report.indexOf(QStringLiteral("Commit: abcdef012345")), -1);
   EXPECT_NE(report.indexOf(QStringLiteral("Launch mode: Proton")), -1);
-  EXPECT_NE(report.indexOf(QStringLiteral("Effective backend: USVFS")), -1);
+  EXPECT_NE(report.indexOf(QStringLiteral("Effective backend: FUSE")), -1);
   EXPECT_NE(report.indexOf(QStringLiteral("Steam Linux Runtime: Missing")), -1);
   EXPECT_NE(report.indexOf(QStringLiteral("Files checked: 1200")), -1);
   EXPECT_NE(report.indexOf(QStringLiteral("Files hashed: 4")), -1);

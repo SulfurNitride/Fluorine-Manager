@@ -45,30 +45,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebp-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# ── Wine-side USVFS runtime ──
-# Pin the fork's full-matrix release containing the Wine short-name change and
-# resolved-snapshot bulk import over upstream 0.5.7.2. The helper compiled by
-# Fluorine remains separate so updates stay auditable.
-ARG USVFS_RELEASE_TAG=v0.5.7.2-wine-snapshot.2
-ARG USVFS_ARCHIVE_SHA256=e6c38a64a2c6b23cc07411180a8958e026c362e3662f1df6542a72f4adcb6ecf
-ARG USVFS_LICENSE_SHA256=6ade493f62fb87b3a2fc83d681eb5cb84e1a7a17d426b0277490c0d618017935
-RUN mkdir -p /opt/fluorine-usvfs /tmp/usvfs-extract && \
-    curl -L --fail --retry 3 \
-      "https://github.com/SulfurNitride/usvfs/releases/download/${USVFS_RELEASE_TAG}/usvfs_${USVFS_RELEASE_TAG}.7z" \
-      -o /tmp/usvfs.7z && \
-    echo "${USVFS_ARCHIVE_SHA256}  /tmp/usvfs.7z" | sha256sum -c - && \
-    7z x -y /tmp/usvfs.7z -o/tmp/usvfs-extract >/dev/null && \
-    cp /tmp/usvfs-extract/bin/usvfs_x64.dll \
-       /tmp/usvfs-extract/bin/usvfs_x86.dll \
-       /tmp/usvfs-extract/bin/usvfs_proxy_x64.exe \
-       /tmp/usvfs-extract/bin/usvfs_proxy_x86.exe \
-       /opt/fluorine-usvfs/ && \
-    curl -L --fail --retry 3 \
-      "https://raw.githubusercontent.com/SulfurNitride/usvfs/${USVFS_RELEASE_TAG}/LICENSE" \
-      -o /opt/fluorine-usvfs/LICENSE && \
-    echo "${USVFS_LICENSE_SHA256}  /opt/fluorine-usvfs/LICENSE" | sha256sum -c - && \
-    rm -rf /tmp/usvfs.7z /tmp/usvfs-extract
-
 # Build a pinned upstream libfuse so Fluorine compiles and bundles matching
 # headers/runtime across supported build images.
 ARG LIBFUSE_VERSION=3.18.2

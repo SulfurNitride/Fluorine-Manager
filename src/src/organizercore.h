@@ -317,10 +317,8 @@ public:
                  const QString& profileName, const QString& customOverwrite,
                  const QList<MOBase::ExecutableForcedLoadSetting>& forcedLibraries,
                  bool useProton,
-                 QString* usvfsRequestPath = nullptr,
                  QString* saveBindMountSource = nullptr,
-                 QString* saveBindMountTarget = nullptr,
-                 QString* usvfsLogPath = nullptr);
+                 QString* saveBindMountTarget = nullptr);
 
   bool checkGameRegistryKey();
 

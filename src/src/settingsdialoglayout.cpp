@@ -37,7 +37,7 @@ void setupSettingsLayout(Ui::SettingsDialog& ui, QWidget* dialog)
       "storage directories folders downloads mods profiles overwrite cache");
   navigation->addSection(ui.protonTab, QObject::tr("Compatibility"),
       QObject::tr("Run Windows games and tools with Proton."),
-      "wine proton prefix runtime slr fuse usvfs performance mangohud launch");
+      "wine proton prefix runtime slr fuse performance mangohud launch");
   navigation->addSection(ui.pluginsTab, QObject::tr("Extensions"),
       QObject::tr("App extensions for game support, installers and tools. "
                   "Enabling or disabling an extension applies immediately."),

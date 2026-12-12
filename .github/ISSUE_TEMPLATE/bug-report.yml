@@ -16,7 +16,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Linux distribution, desktop, game, Proton version, and FUSE or USVFS backend. Include portable or installed setup if relevant.
+      description: Linux distribution, desktop, game and Proton version. Include portable or installed setup if relevant.
     validations:
       required: true
   - type: textarea

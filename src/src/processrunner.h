@@ -143,7 +143,7 @@ public:
   env::NativeProcess takeProcess();
 
   // The names used by process-tree tracking after launch preparation, which
-  // may add the real game target or a USVFS helper to the initial binary.
+  // may add the real game target to the initial binary.
   QStringList expectedExecutablesForTracking() const;
 
 private:

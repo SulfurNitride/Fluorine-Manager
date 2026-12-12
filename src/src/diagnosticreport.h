@@ -33,7 +33,6 @@ enum class DiagnosticReportBackend
 {
   Unknown,
   Fuse,
-  Usvfs,
   GameManaged
 };
 

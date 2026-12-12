@@ -2058,23 +2058,6 @@ void FuseConnector::setRootBuilderEnabled(bool enabled,
   m_rootStorageDir     = storageDir;
 }
 
-void FuseConnector::prepareRootFilesForUsvfs(const MappingType& mapping)
-{
-  auto* game = qApp->property("managed_game").value<MOBase::IPluginGame*>();
-  if (game == nullptr) {
-    throw FuseConnectorException(QObject::tr("Managed game not available"));
-  }
-
-  const QString gameDir = game->gameDirectory().absolutePath();
-  const QString dataDir = game->dataDirectory().absolutePath();
-  const QString overwriteDir = Settings::instance().paths().overwrite();
-  m_gameDir = gameDir.toStdString();
-
-  if (m_rootBuilderEnabled) {
-    deployRootFiles(buildModsFromMapping(mapping, dataDir, overwriteDir));
-  }
-}
-
 static std::string findRootDir(const std::string& modPath)
 {
   // Case-insensitive search for "Root" subdirectory

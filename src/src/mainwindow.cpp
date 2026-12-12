@@ -46,7 +46,6 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include "fluorineconfig.h"
 #include "setupchecks.h"
 #include "diagnosticreport.h"
-#include "vfsbackend.h"
 #include "guessedvalue.h"
 #include "imodinterface.h"
 #include "installationmanager.h"
@@ -2675,34 +2674,12 @@ SetupCheckInputs MainWindow::setupCheckInputs()
   if (settings.value(QStringLiteral("fluorine/vfs_root_builder"), true).toBool()) {
     input.rootBuilderFolders = rootBuilderFolders();
   }
-  const auto configuredBackend = parseVfsBackend(
-      settings.value(kVfsBackendSetting, QStringLiteral("fuse")).toString());
   input.backendRequired = game == nullptr || game->usesVFS();
   if (!input.backendRequired) {
     input.effectiveBackendDescription = tr("Managed by the game");
     input.backendStatusDetail = tr("This game manages its own mod filesystem.");
-  } else if (!input.useProton.has_value()) {
-    input.effectiveBackendDescription = tr("Select a program");
-    input.backendStatusDetail = tr("The effective backend depends on the selected program.");
-  } else if (useUsvfsForLaunch(configuredBackend, *input.useProton)) {
-    input.effectiveBackendDescription = tr("USVFS (Windows programs)");
-    const QDir runtime(QDir(QCoreApplication::applicationDirPath()).filePath("usvfs"));
-    input.backendPrerequisitePath = runtime.absolutePath();
-    QStringList missing;
-    for (const auto* name : {"fluorine-usvfs-launcher.exe", "usvfs_x64.dll",
-                             "usvfs_x86.dll", "usvfs_proxy_x64.exe",
-                             "usvfs_proxy_x86.exe"}) {
-      const QFileInfo file(runtime.filePath(QString::fromLatin1(name)));
-      if (!file.isFile() || !file.isReadable()) missing.append(QString::fromLatin1(name));
-    }
-    input.backendPrerequisiteAvailable = missing.isEmpty();
-    input.backendStatusDetail = missing.isEmpty()
-        ? tr("Bundled USVFS files are present. Hooking is checked when launching.")
-        : tr("Missing or unreadable USVFS files: %1. Repair the app installation "
-             "or select FUSE in Compatibility.").arg(missing.join(", "));
   } else {
-    input.effectiveBackendDescription = configuredBackend == VfsBackend::Usvfs
-        ? tr("FUSE (native program override)") : tr("FUSE");
+    input.effectiveBackendDescription = tr("FUSE");
     input.backendPrerequisitePath = QStringLiteral("/dev/fuse");
     const QFileInfo device(input.backendPrerequisitePath);
     input.backendPrerequisiteAvailable =
@@ -2801,12 +2778,8 @@ void MainWindow::issueTriggered()
   }
   if (!inputs.backendRequired) {
     context.effective_backend = DiagnosticReportBackend::GameManaged;
-  } else if (inputs.useProton.has_value()) {
-    const QSettings settings(m_OrganizerCore.settings().filename(), QSettings::IniFormat);
-    const auto configured = parseVfsBackend(
-        settings.value(kVfsBackendSetting, QStringLiteral("fuse")).toString());
-    context.effective_backend = useUsvfsForLaunch(configured, *inputs.useProton)
-        ? DiagnosticReportBackend::Usvfs : DiagnosticReportBackend::Fuse;
+  } else {
+    context.effective_backend = DiagnosticReportBackend::Fuse;
   }
   for (const auto& row : SetupCheckModel::evaluate(inputs)) {
     auto availability = DiagnosticReportAvailability::Unknown;

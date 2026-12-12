@@ -20,7 +20,6 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include "editexecutablesdialog.h"
 #include "launchenvironment.h"
 #include "settingsnavigation.h"
-#include "vfsbackend.h"
 #include <QPlainTextEdit>
 #include "filedialogmemory.h"
 #include "fluorinetheme.h"
@@ -410,32 +409,12 @@ void EditExecutablesDialog::updateUI(const QListWidgetItem* item, const Executab
 
 void EditExecutablesDialog::updateLibraryAvailability()
 {
-  const auto* executable = selectedExe();
-  const auto* game = m_organizerCore.managedGame();
-  const QSettings settings(m_organizerCore.settings().filename(), QSettings::IniFormat);
-  const auto backend = parseVfsBackend(
-      settings.value(kVfsBackendSetting, QStringLiteral("fuse")).toString());
-  const bool available = executable && game &&
-      useUsvfsForLaunch(backend, executable->useProton(), game->usesVFS());
-  ui->forceLoadLibraries->setEnabled(available);
-  ui->configureLibraries->setEnabled(available && ui->forceLoadLibraries->isChecked());
-
-  if (!executable) {
-    ui->librarySupportHint->setText(tr("Select a program to configure DLL loading."));
-  } else if (!game || !game->usesVFS()) {
-    ui->librarySupportHint->setText(
-        tr("This game manages its own mod filesystem. These DLL settings are not applied."));
-  } else if (!executable->useProton()) {
-    ui->librarySupportHint->setText(
-        tr("DLL loading is for Windows programs run through Proton. Stored settings are kept."));
-  } else if (backend != VfsBackend::Usvfs) {
-    ui->librarySupportHint->setText(
-        tr("This setup uses FUSE. DLL loading requires USVFS in Settings → Compatibility. "
-           "Stored settings are kept."));
-  } else {
-    ui->librarySupportHint->setText(
-        tr("Load configured DLLs when this Windows program starts. Only needed for specific tools or mods."));
-  }
+  // Forcing DLLs into a program needed the USVFS backend, which Fluorine no
+  // longer ships; FUSE can't load libraries into a process. Profiles keep any
+  // lists already stored.
+  ui->forceLoadLibraries->setVisible(false);
+  ui->configureLibraries->setVisible(false);
+  ui->librarySupportHint->setVisible(false);
 }
 
 void EditExecutablesDialog::setButtons(const QListWidgetItem* item, const Executable* e)
