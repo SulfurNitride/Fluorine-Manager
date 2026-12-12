@@ -166,6 +166,15 @@ target_link_libraries(test_pefileutils PRIVATE
 add_test(NAME test_pefileutils COMMAND test_pefileutils)
 
 # ---------------------------------------------------------------------------
+# The launcher's saved environment for host programs (#227)
+# ---------------------------------------------------------------------------
+add_executable(test_hostprocessenvironment EXCLUDE_FROM_ALL test_hostprocessenvironment.cpp)
+set_target_properties(test_hostprocessenvironment PROPERTIES
+    AUTOMOC OFF CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(test_hostprocessenvironment PRIVATE Qt6::Core mo2::uibase GTest::gtest)
+add_test(NAME test_hostprocessenvironment COMMAND test_hostprocessenvironment)
+
+# ---------------------------------------------------------------------------
 # Curated guide recipe validation and resumable state journal
 # ---------------------------------------------------------------------------
 add_executable(test_curatedguide EXCLUDE_FROM_ALL
@@ -1191,7 +1200,7 @@ add_custom_target(fluorine-tests
             test_library_setup_panel
             test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
             test_conflict_sorting test_launch_environment test_audioruntime
-            test_plugincompatibility test_pefileutils test_curatedguide
+            test_plugincompatibility test_pefileutils test_hostprocessenvironment test_curatedguide
             test_metainiutils test_fomoddependency test_fomodpaths test_registry_ini test_persistentcookiejar test_fluorineupdater
             test_vfs_backend
             test_fluorineconfigownership

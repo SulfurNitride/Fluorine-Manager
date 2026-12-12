@@ -690,15 +690,45 @@ set -euo pipefail
 SELF="$(readlink -f "$0")"
 HERE="$(cd "$(dirname "$SELF")" && pwd)"
 
-# Save the original environment so game launches (Proton/Wine) can restore it.
-# Without this, our bundled LD_LIBRARY_PATH leaks into game processes and
-# causes library conflicts.
-export FLUORINE_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
-export FLUORINE_ORIG_LD_PRELOAD="${LD_PRELOAD:-}"
-export FLUORINE_ORIG_PATH="${PATH}"
-export FLUORINE_ORIG_XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export FLUORINE_ORIG_QT_PLUGIN_PATH="${QT_PLUGIN_PATH:-}"
-export FLUORINE_ORIG_QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-}"
+# Save the original environment so child processes (games, xdg-open/kde-open,
+# tools) can restore it. Without this, our bundled LD_LIBRARY_PATH leaks into
+# them and they load our Qt and other libraries instead of the system's.
+#
+# When this launcher runs inside Fluorine's own environment (MO2_BASE_DIR set,
+# e.g. the in-app updater restarting through it), the current values are ours:
+# keep the originals the outer launcher saved. Either way, drop any folder of a
+# Fluorine bundle, which also repairs originals an older updater saved wrongly.
+fluorine_saved() {
+    local name="$1" orig="FLUORINE_ORIG_$1"
+    if [ -n "${MO2_BASE_DIR:-}" ] && [ -n "${!orig+x}" ]; then
+        printf '%s' "${!orig}"
+    else
+        printf '%s' "${!name-}"
+    fi
+}
+fluorine_strip_bundled() {
+    local entry kept=() parts=()
+    IFS=: read -r -a parts <<< "$1"
+    for entry in "${parts[@]}"; do
+        [ -n "$entry" ] || continue
+        case "$entry" in "$HERE"|"$HERE"/*) continue ;; esac
+        if [ -n "${MO2_BASE_DIR:-}" ]; then
+            case "$entry" in "$MO2_BASE_DIR"|"$MO2_BASE_DIR"/*) continue ;; esac
+        fi
+        kept+=("$entry")
+    done
+    local IFS=:
+    printf '%s' "${kept[*]}"
+}
+FLUORINE_SAVED_PATH="$(fluorine_strip_bundled "$(fluorine_saved PATH)")"
+FLUORINE_SAVED_XDG_DATA_DIRS="$(fluorine_saved XDG_DATA_DIRS)"
+export FLUORINE_ORIG_LD_LIBRARY_PATH="$(fluorine_strip_bundled "$(fluorine_saved LD_LIBRARY_PATH)")"
+export FLUORINE_ORIG_LD_PRELOAD="$(fluorine_saved LD_PRELOAD)"
+export FLUORINE_ORIG_PATH="${FLUORINE_SAVED_PATH:-/usr/local/bin:/usr/bin:/bin}"
+export FLUORINE_ORIG_XDG_DATA_DIRS="${FLUORINE_SAVED_XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export FLUORINE_ORIG_QT_PLUGIN_PATH="$(fluorine_strip_bundled "$(fluorine_saved QT_PLUGIN_PATH)")"
+export FLUORINE_ORIG_QT_QPA_PLATFORMTHEME="$(fluorine_saved QT_QPA_PLATFORMTHEME)"
+unset FLUORINE_SAVED_PATH FLUORINE_SAVED_XDG_DATA_DIRS
 
 # Clear any injected preload for the bundled Qt6 process. Game launches restore
 # the original value via FLUORINE_ORIG_LD_PRELOAD.

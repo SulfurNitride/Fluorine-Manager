@@ -3,6 +3,7 @@
 #include "shared/util.h"
 
 #include <log.h>
+#include <utility.h>
 
 #include <QApplication>
 #include <QDir>
@@ -189,11 +190,18 @@ void FluorineUpdateInstaller::install(
 
                   emit statusChanged(
                       tr("Update staged. Restarting Fluorine Manager…"));
-                  const bool helperStarted = QProcess::startDetached(
-                      QStringLiteral("/usr/bin/env"),
+                  // The new launcher saves the environment it starts in as
+                  // the one to restore for browsers and games, so give it the
+                  // original one, not ours (#227).
+                  QProcess helperProcess;
+                  helperProcess.setProgram(QStringLiteral("/usr/bin/env"));
+                  helperProcess.setArguments(
                       {QStringLiteral("bash"), helperPath,
                        QString::number(static_cast<qint64>(::getpid())),
                        newLauncher});
+                  helperProcess.setProcessEnvironment(
+                      MOBase::hostProcessEnvironment());
+                  const bool helperStarted = helperProcess.startDetached();
                   if (!helperStarted) {
                     fail(tr("Unable to start the update restart helper."));
                     return;

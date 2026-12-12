@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include <QDir>
 #include <QIcon>
 #include <QList>
+#include <QProcessEnvironment>
 #include <QString>
 #include <QTextStream>
 #include <QUrl>
@@ -296,6 +297,13 @@ QDLLEXPORT void removeOldFiles(const QString& path, const QString& pattern,
                                int numToKeep, QDir::SortFlags sorting = QDir::Time);
 
 QDLLEXPORT QIcon iconForExecutable(const QString& filePath);
+
+/**
+ * @brief The environment Fluorine's launcher was started from, for host programs
+ *        (browsers, file managers, updater restarts): the saved FLUORINE_ORIG_*
+ *        values restored, bundle folders and bundle-only variables removed.
+ */
+QDLLEXPORT QProcessEnvironment hostProcessEnvironment();
 
 QDLLEXPORT QString getFileVersion(QString const& filepath);
 QDLLEXPORT QString getProductVersion(QString const& program);

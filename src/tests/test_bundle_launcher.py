@@ -159,6 +159,66 @@ class BundleLauncherTests(unittest.TestCase):
         self.launch(self.bundle / "fluorine-manager")
         self.assertEqual(capture.read_text(), "gtk3\ngtk3")
 
+    def capture_saved_environment(self):
+        self.write_executable(
+            self.bundle / "ModOrganizer-core",
+            '#!/usr/bin/env bash\nprintf "started" > "$FLUORINE_TEST_CAPTURE"\n'
+            'printf "%s\\n%s\\n%s\\n%s" "${FLUORINE_ORIG_LD_LIBRARY_PATH-unset}" '
+            '"${FLUORINE_ORIG_PATH-unset}" "${FLUORINE_ORIG_LD_PRELOAD-unset}" '
+            '"${FLUORINE_ORIG_QT_PLUGIN_PATH-unset}" > "$FLUORINE_TEST_ENV_CAPTURE"\n',
+        )
+        capture = self.root / "saved-env"
+        self.env["FLUORINE_TEST_ENV_CAPTURE"] = str(capture)
+        return capture
+
+    def test_saves_the_callers_environment(self):
+        capture = self.capture_saved_environment()
+        for name in ["MO2_BASE_DIR", "QT_PLUGIN_PATH"] + [
+                k for k in self.env if k.startswith("FLUORINE_ORIG_")]:
+            self.env.pop(name, None)
+        self.env.update(LD_LIBRARY_PATH="/opt/runtime/lib", PATH="/usr/bin:/bin",
+                        LD_PRELOAD="libgamemodeauto.so.0")
+        self.launch(self.bundle / "fluorine-manager")
+        self.assertEqual(capture.read_text().split("\n"),
+                         ["/opt/runtime/lib", "/usr/bin:/bin", "libgamemodeauto.so.0", ""])
+
+    def test_restart_from_inside_fluorine_keeps_the_original_environment(self):
+        # #227: the in-app updater restarts through the launcher with Fluorine's
+        # own environment. Saving that as "original" made xdg-open/kde-open and
+        # games load the bundled Qt.
+        capture = self.capture_saved_environment()
+        run = str(self.installed)
+        self.env.update(
+            MO2_BASE_DIR=run,
+            LD_LIBRARY_PATH=f"{run}/lib",
+            PATH=f"{run}/lib:{run}:/usr/bin:/bin",
+            QT_PLUGIN_PATH=f"{run}/qt6plugins",
+            FLUORINE_ORIG_LD_LIBRARY_PATH="",
+            FLUORINE_ORIG_PATH="/usr/bin:/bin",
+            FLUORINE_ORIG_LD_PRELOAD="libgamemodeauto.so.0",
+            FLUORINE_ORIG_QT_PLUGIN_PATH="",
+        )
+        self.env.pop("LD_PRELOAD", None)
+        self.launch(self.bundle / "fluorine-manager")
+        self.assertEqual(capture.read_text().split("\n"),
+                         ["", "/usr/bin:/bin", "libgamemodeauto.so.0", ""])
+
+    def test_restart_repairs_originals_saved_with_bundled_folders(self):
+        capture = self.capture_saved_environment()
+        run = str(self.installed)
+        self.env.update(
+            MO2_BASE_DIR=run,
+            LD_LIBRARY_PATH=f"{run}/lib",
+            PATH=f"{run}/lib:{run}:/usr/bin",
+            FLUORINE_ORIG_LD_LIBRARY_PATH=f"{run}/lib:/opt/runtime/lib",
+            FLUORINE_ORIG_PATH=f"{run}/lib:{run}:/usr/bin",
+            FLUORINE_ORIG_LD_PRELOAD="",
+            FLUORINE_ORIG_QT_PLUGIN_PATH=f"{run}/qt6plugins",
+        )
+        self.launch(self.bundle / "fluorine-manager")
+        self.assertEqual(capture.read_text().split("\n"),
+                         ["/opt/runtime/lib", "/usr/bin", "", ""])
+
     def test_file_picker_without_portal_plugin_keeps_qt_fallback(self):
         self.write_executable(
             self.bundle / "ModOrganizer-core",
