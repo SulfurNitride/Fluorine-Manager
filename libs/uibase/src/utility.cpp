@@ -1075,16 +1075,12 @@ QIcon iconForExecutable(const QString& filePath)
 
 QString getFileVersion(QString const& filepath)
 {
-  // On Linux, there is no Windows PE file version. Return empty.
-  (void)filepath;
-  return "";
+  return peFileVersion(filepath);
 }
 
 QString getProductVersion(QString const& filepath)
 {
-  // On Linux, there is no Windows PE product version. Return empty.
-  (void)filepath;
-  return "";
+  return peProductVersion(filepath);
 }
 
 void deleteChildWidgets(QWidget* w)

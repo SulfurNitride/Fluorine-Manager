@@ -1,6 +1,8 @@
 #include "iconextractor.h"
 
 #include <QFile>
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 
 // Minimal PE resource parser to extract icons without external dependencies.
@@ -265,30 +267,290 @@ QByteArray tryExtractIcons(const QByteArray& fileData)
   return bestIco;
 }
 
+// ---------------------------------------------------------------------------
+// Version resources (RT_VERSION). Unlike the icon walker above, every read here
+// is bounds-checked: plugins call getFileVersion on arbitrary mod DLLs.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t RT_VERSION          = 16;
+constexpr uint32_t VS_FFI_SIGNATURE    = 0xFEEF04BDu;
+constexpr int VS_FIXEDFILEINFO_SIZE    = 52;
+
+bool inBounds(int64_t offset, int64_t length, int64_t size)
+{
+  return offset >= 0 && length >= 0 && offset <= size && length <= size - offset;
+}
+
+/// The first leaf of the first entry at each level under a root resource type,
+/// as Windows' GetFileVersionInfo picks it.
+QByteArray findFirstResource(const QByteArray& fileData, uint32_t type)
+{
+  const int64_t sz = fileData.size();
+  const char* d    = fileData.constData();
+
+  if (sz < 64 || d[0] != 'M' || d[1] != 'Z')
+    return {};
+  const int64_t peOffset = r32(d + 60);
+  if (!inBounds(peOffset, 24, sz) || memcmp(d + peOffset, "PE\0\0", 4) != 0)
+    return {};
+
+  const char* coff           = d + peOffset + 4;
+  const uint16_t numSections = r16(coff + 2);
+  const uint16_t optHdrSize  = r16(coff + 16);
+  const int64_t optOffset    = peOffset + 24;
+  if (!inBounds(optOffset, optHdrSize, sz) || optHdrSize < 2)
+    return {};
+  const char* optHdr = d + optOffset;
+
+  int dirStart = 0;
+  switch (r16(optHdr)) {
+  case 0x10b: dirStart = 96; break;   // PE32
+  case 0x20b: dirStart = 112; break;  // PE32+
+  default: return {};
+  }
+  if (optHdrSize < dirStart + 3 * 8)
+    return {};
+  const uint32_t resRva  = r32(optHdr + dirStart + 2 * 8);
+  const uint32_t resSize = r32(optHdr + dirStart + 2 * 8 + 4);
+  if (resRva == 0 || resSize == 0)
+    return {};
+
+  const int64_t sectionsOffset = optOffset + optHdrSize;
+  if (!inBounds(sectionsOffset, int64_t(numSections) * 40, sz))
+    return {};
+  const char* sections = d + sectionsOffset;
+
+  const int64_t resOffset = rvaToOffset(resRva, sections, numSections);
+  if (resOffset < 0 || resOffset >= sz)
+    return {};
+  // Some linkers round the directory size past the section's raw data.
+  const int64_t resLength = std::min<int64_t>(resSize, sz - resOffset);
+  const char* res         = d + resOffset;
+
+  // Returns the target of the first entry (matching wantId at the root), or -1.
+  auto entryAt = [&](uint32_t dirOffset, bool matchId, uint32_t wantId,
+                     bool wantDir) -> int64_t {
+    if (!inBounds(dirOffset, 16, resLength))
+      return -1;
+    const char* dir   = res + dirOffset;
+    const int count   = r16(dir + 12) + r16(dir + 14);
+    if (!inBounds(int64_t(dirOffset) + 16, int64_t(count) * 8, resLength))
+      return -1;
+    for (int i = 0; i < count; ++i) {
+      const char* e       = dir + 16 + i * 8;
+      const uint32_t name = r32(e);
+      const uint32_t data = r32(e + 4);
+      if (matchId && ((name & 0x80000000u) != 0 || name != wantId))
+        continue;
+      if (((data & 0x80000000u) != 0) != wantDir)
+        return -1;
+      return data & 0x7FFFFFFFu;
+    }
+    return -1;
+  };
+
+  const int64_t typeDir = entryAt(0, true, type, true);
+  if (typeDir < 0)
+    return {};
+  const int64_t nameDir = entryAt(uint32_t(typeDir), false, 0, true);
+  if (nameDir < 0)
+    return {};
+  const int64_t leaf = entryAt(uint32_t(nameDir), false, 0, false);
+  if (leaf < 0 || !inBounds(leaf, 16, resLength))
+    return {};
+
+  const uint32_t dataRva  = r32(res + leaf);
+  const uint32_t dataSize = r32(res + leaf + 4);
+  const int64_t dataOffset = rvaToOffset(dataRva, sections, numSections);
+  if (!inBounds(dataOffset, dataSize, sz))
+    return {};
+  return {d + dataOffset, static_cast<qsizetype>(dataSize)};
+}
+
+/// One VS_VERSIONINFO / StringFileInfo / StringTable / String / Var node.
+struct VersionBlock
+{
+  QString key;
+  const char* value = nullptr;
+  int64_t valueLength = 0;  // As stored: WORDs for text nodes, bytes otherwise.
+  bool text = false;
+  const char* children = nullptr;
+  const char* end      = nullptr;
+};
+
+int64_t align4(int64_t offset) { return (offset + 3) & ~int64_t(3); }
+
+/// Reads the node at offset (relative to base, which is 4-byte aligned like the
+/// resource itself); false when it doesn't fit before limit.
+bool readVersionBlock(const char* base, int64_t offset, int64_t limit,
+                      VersionBlock& block)
+{
+  if (!inBounds(offset, 6, limit))
+    return false;
+  const char* p         = base + offset;
+  const uint16_t length = r16(p);
+  if (length < 6 || !inBounds(offset, length, limit))
+    return false;
+  const int64_t end = offset + length;
+
+  block.valueLength = r16(p + 2);
+  block.text        = r16(p + 4) == 1;
+  block.key.clear();
+  int64_t pos = offset + 6;
+  for (;; pos += 2) {
+    if (pos + 2 > end)
+      return false;
+    const char16_t ch = r16(base + pos);
+    if (ch == 0)
+      break;
+    block.key.append(QChar(ch));
+  }
+  pos = std::min(align4(pos + 2), end);
+
+  const int64_t valueBytes =
+      std::min(block.text ? block.valueLength * 2 : block.valueLength, end - pos);
+  block.value    = base + pos;
+  block.children = base + std::min(align4(pos + valueBytes), end);
+  block.end      = base + end;
+  return true;
+}
+
+template <typename F>
+void forEachChild(const char* base, const VersionBlock& parent, F&& fn)
+{
+  const int64_t limit = parent.end - base;
+  int64_t offset      = parent.children - base;
+  VersionBlock child;
+  while (readVersionBlock(base, offset, limit, child)) {
+    fn(child);
+    offset = align4((child.end - base));
+  }
+}
+
+/// A String node's value; wValueLength is unreliable across resource compilers,
+/// so read up to the terminator within the node.
+QString blockText(const VersionBlock& block)
+{
+  QString text;
+  for (const char* p = block.value; p + 2 <= block.end; p += 2) {
+    const char16_t ch = r16(p);
+    if (ch == 0)
+      break;
+    text.append(QChar(ch));
+  }
+  return text;
+}
+
+bool readVersionRoot(const QByteArray& resource, VersionBlock& root)
+{
+  return readVersionBlock(resource.constData(), 0, resource.size(), root) &&
+         root.key == QLatin1String("VS_VERSION_INFO");
+}
+
 }  // namespace
+
+QString extractPeFileVersion(const QByteArray& fileData)
+{
+  const QByteArray resource = findFirstResource(fileData, RT_VERSION);
+  VersionBlock root;
+  if (!readVersionRoot(resource, root) || root.valueLength < VS_FIXEDFILEINFO_SIZE ||
+      root.end - root.value < VS_FIXEDFILEINFO_SIZE ||
+      r32(root.value) != VS_FFI_SIGNATURE) {
+    return {};
+  }
+
+  // Same a.b.c.d form MO2 builds from dwFileVersionMS/LS on Windows.
+  const uint32_t ms = r32(root.value + 8);
+  const uint32_t ls = r32(root.value + 12);
+  return QStringLiteral("%1.%2.%3.%4")
+      .arg(ms >> 16)
+      .arg(ms & 0xFFFFu)
+      .arg(ls >> 16)
+      .arg(ls & 0xFFFFu);
+}
+
+QString extractPeProductVersion(const QByteArray& fileData)
+{
+  const QByteArray resource = findFirstResource(fileData, RT_VERSION);
+  const char* base          = resource.constData();
+  VersionBlock root;
+  if (!readVersionRoot(resource, root))
+    return {};
+
+  // Windows MO2 reads \StringFileInfo\<first Translation>\ProductVersion; fall
+  // back to the first table that has one when the translation doesn't match.
+  QString wantedTable;
+  forEachChild(base, root, [&](const VersionBlock& info) {
+    if (info.key != QLatin1String("VarFileInfo"))
+      return;
+    forEachChild(base, info, [&](const VersionBlock& var) {
+      if (wantedTable.isEmpty() && var.key == QLatin1String("Translation") &&
+          var.end - var.value >= 4) {
+        wantedTable = QStringLiteral("%1%2")
+                          .arg(r16(var.value), 4, 16, QLatin1Char('0'))
+                          .arg(r16(var.value + 2), 4, 16, QLatin1Char('0'));
+      }
+    });
+  });
+
+  QString preferred;
+  QString fallback;
+  forEachChild(base, root, [&](const VersionBlock& info) {
+    if (info.key != QLatin1String("StringFileInfo"))
+      return;
+    forEachChild(base, info, [&](const VersionBlock& table) {
+      forEachChild(base, table, [&](const VersionBlock& entry) {
+        if (entry.key != QLatin1String("ProductVersion"))
+          return;
+        if (table.key.compare(wantedTable, Qt::CaseInsensitive) == 0 &&
+            preferred.isNull()) {
+          preferred = blockText(entry);
+        } else if (fallback.isNull()) {
+          fallback = blockText(entry);
+        }
+      });
+    });
+  });
+
+  return preferred.isNull() ? fallback : preferred;
+}
+
+namespace
+{
+/// Runs fn over a read-only mapping of the file; a default T when it can't be mapped.
+template <typename T, typename F>
+T withMappedFile(const QString& path, F&& fn)
+{
+  QFile f(path);
+  if (!f.open(QIODevice::ReadOnly))
+    return {};
+  const qint64 size = f.size();
+  if (size <= 0)
+    return {};
+  uchar* const mapped = f.map(0, size);
+  if (mapped == nullptr)
+    return {};
+  // The parsers copy only the records they need, so a raw view avoids reading
+  // large game executables into a temporary QByteArray.
+  const QByteArray view = QByteArray::fromRawData(
+      reinterpret_cast<const char*>(mapped), static_cast<qsizetype>(size));
+  T result = fn(view);
+  f.unmap(mapped);
+  return result;
+}
+}  // namespace
+
+QString peFileVersion(const QString& path)
+{
+  return withMappedFile<QString>(path, extractPeFileVersion);
+}
+
+QString peProductVersion(const QString& path)
+{
+  return withMappedFile<QString>(path, extractPeProductVersion);
+}
 
 QByteArray extractExeIcon(const QString& exePath)
 {
-  QFile f(exePath);
-  if (!f.open(QIODevice::ReadOnly))
-    return {};
-
-  const qint64 size = f.size();
-  if (size <= 0) {
-    return {};
-  }
-
-  uchar* const mapped = f.map(0, size);
-  if (mapped == nullptr) {
-    return {};
-  }
-
-  // The PE parser only copies the small resource records and icon payloads it
-  // needs. A raw view avoids reading large game executables into a temporary
-  // QByteArray merely to inspect their resource table.
-  const QByteArray view = QByteArray::fromRawData(
-      reinterpret_cast<const char*>(mapped), static_cast<qsizetype>(size));
-  QByteArray icon = tryExtractIcons(view);
-  f.unmap(mapped);
-  return icon;
+  return withMappedFile<QByteArray>(exePath, tryExtractIcons);
 }

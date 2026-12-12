@@ -175,6 +175,28 @@ target_link_libraries(test_hostprocessenvironment PRIVATE Qt6::Core mo2::uibase 
 add_test(NAME test_hostprocessenvironment COMMAND test_hostprocessenvironment)
 
 # ---------------------------------------------------------------------------
+# PE version resources behind mobase.getFileVersion / getProductVersion
+# ---------------------------------------------------------------------------
+add_executable(test_peversion EXCLUDE_FROM_ALL
+    test_peversion.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/iconextractor.cpp
+)
+set_target_properties(test_peversion PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_peversion PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_peversion PRIVATE
+    Qt6::Core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_peversion COMMAND test_peversion)
+
+# ---------------------------------------------------------------------------
 # Curated guide recipe validation and resumable state journal
 # ---------------------------------------------------------------------------
 add_executable(test_curatedguide EXCLUDE_FROM_ALL
@@ -1196,7 +1218,7 @@ add_custom_target(fluorine-tests
             test_library_setup_panel
             test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
             test_conflict_sorting test_launch_environment test_audioruntime
-            test_plugincompatibility test_pefileutils test_hostprocessenvironment test_curatedguide
+            test_plugincompatibility test_pefileutils test_peversion test_hostprocessenvironment test_curatedguide
             test_metainiutils test_fomoddependency test_fomodpaths test_registry_ini test_persistentcookiejar test_fluorineupdater
             test_vfs_backend
             test_fluorineconfigownership
