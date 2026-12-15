@@ -1,5 +1,7 @@
 #include "mo2filesystem.h"
 
+#include "../openfilelimit.h"
+
 #include <fcntl.h>
 #include <linux/falloc.h>
 #include <linux/fs.h>
@@ -1825,27 +1827,11 @@ void mo2_init(void* userdata, struct fuse_conn_info* conn)
     }
   }
 
-  // Bump RLIMIT_NOFILE.  We hold one real fd per open file so games that
-  // stream hundreds of BSAs concurrently would otherwise hit the default
-  // 1024 soft limit.  Raise to hard limit (or a sane cap).
-  {
-    struct rlimit rl{};
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-      rlim_t wanted = rl.rlim_max;
-      if (wanted == RLIM_INFINITY || wanted > 1048576) {
-        wanted = 1048576;
-      }
-      if (rl.rlim_cur < wanted) {
-        rl.rlim_cur = wanted;
-        if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
-          std::fprintf(stderr, "[VFS] setrlimit(NOFILE) failed: errno=%d\n", errno);
-        } else {
-          std::fprintf(stderr, "[VFS] RLIMIT_NOFILE raised to %llu\n",
-                       static_cast<unsigned long long>(rl.rlim_cur));
-        }
-      }
-    }
-  }
+  // We hold one real fd per open file, so games that stream hundreds of BSAs
+  // concurrently would otherwise hit the default 1024 soft limit. main()
+  // already raises it at startup; this covers embedders that mount the VFS
+  // without going through main(). A no-op when already raised.
+  openfilelimit::raiseToHardLimit("VFS");
 
   // ── Disable AUTO_INVAL_DATA (CRITICAL for performance) ──
   // AUTO_INVAL_DATA forces a getattr() on EVERY read() to check mtime,

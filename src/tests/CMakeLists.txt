@@ -485,6 +485,7 @@ add_test(NAME test_vfs_descriptor_cleanup COMMAND test_vfs_descriptor_cleanup)
 add_executable(test_vfs_inplace_writes EXCLUDE_FROM_ALL
     test_vfs_inplace_writes.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/mo2filesystem.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/openfilelimit.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/inodetable.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/openfilecleanup.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/overwritemanager.cpp
@@ -508,6 +509,27 @@ target_link_libraries(test_vfs_inplace_writes PRIVATE
     GTest::gtest_main
 )
 add_test(NAME test_vfs_inplace_writes COMMAND test_vfs_inplace_writes)
+
+# ---------------------------------------------------------------------------
+# RLIMIT_NOFILE is raised toward the hard limit at startup
+# ---------------------------------------------------------------------------
+add_executable(test_openfilelimit EXCLUDE_FROM_ALL
+    test_openfilelimit.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/openfilelimit.cpp
+)
+set_target_properties(test_openfilelimit PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_openfilelimit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_openfilelimit PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_openfilelimit COMMAND test_openfilelimit)
 
 # ---------------------------------------------------------------------------
 # FUSE mount path alias detection used by stale-mount recovery
@@ -1230,7 +1252,7 @@ add_custom_target(fluorine-tests
             test_external_dir_mapping test_portablelauncherscript test_xdgpaths
             test_vfs_file_ops
             test_shell_operations
-            test_vfs_descriptor_cleanup test_vfs_inplace_writes test_mount_path_utils
+            test_vfs_descriptor_cleanup test_vfs_inplace_writes test_openfilelimit test_mount_path_utils
             test_prefixinipaths
             test_vfs_runtime_index
             test_gamebryo_save_compression

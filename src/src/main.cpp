@@ -10,6 +10,7 @@
 #include "moapplication.h"
 #include "multiprocess.h"
 #include "nxmhandler_linux.h"
+#include "openfilelimit.h"
 #include "organizercore.h"
 #include "shared/util.h"
 #include "thread_utils.h"
@@ -74,6 +75,12 @@ void selectNativeDialogPlatformTheme()
 
 int main(int argc, char* argv[])
 {
+  // Large mod lists (and games using SSE Engine Fixes' maxstdio=8192) need
+  // far more than the common 1024 soft limit, both during installs and once
+  // the VFS is mounted. Raise it first so every later phase and every
+  // launched child inherits it.
+  openfilelimit::raiseToHardLimit("Fluorine");
+
   const int r = run(argc, argv);
   std::cout << "mod organizer done\n";
   return r;
