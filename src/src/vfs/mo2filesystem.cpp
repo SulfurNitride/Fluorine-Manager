@@ -647,11 +647,28 @@ bool pathTouchesMutation(const std::string& cachedPath, const std::string& chang
          isStrictDescendantPath(changedPath, cachedPath);
 }
 
+bool isPluginTracePath(const std::string& lower)
+{
+  // Plugins plus the temp/backup names editors use while saving them, such as
+  // xEdit's "Foo.esp.save.<timestamp>".
+  const std::size_t slash = lower.rfind('/');
+  const std::string_view leaf =
+      std::string_view(lower).substr(slash == std::string::npos ? 0 : slash + 1);
+  for (const std::string_view ext : {".esp", ".esm", ".esl"}) {
+    const std::size_t at = leaf.find(ext);
+    if (at == std::string_view::npos) continue;
+    const std::size_t end = at + ext.size();
+    if (end == leaf.size() || leaf[end] == '.') return true;
+  }
+  return false;
+}
+
 bool shouldTracePath(const std::string& path)
 {
   const std::string lower = normalizeForLookup(path);
   return lower.ends_with(".hkx") ||
-         lower.find("meshes/actors/") != std::string::npos;
+         lower.find("meshes/actors/") != std::string::npos ||
+         isPluginTracePath(lower);
 }
 
 bool shouldTraceAudioReadPath(const std::string& path)
@@ -810,6 +827,57 @@ std::string originForPath(Mo2FsContext* ctx, const std::string& realPath)
     }
   }
   return "Mod";
+}
+
+// Records that a mod file left `relative`, so a file put back there returns to
+// the mod (see Mo2FsContext::vacated_mod_files). Base-game, staged and
+// overwrite files are not recorded. Call with namespace_mutation_mutex held.
+void rememberVacatedModFile(Mo2FsContext* ctx, const std::string& relative,
+                            const NodeSnapshot& snap)
+{
+  if (!snap.found || snap.is_directory || snap.is_backing || snap.real_path.empty())
+    return;
+  if (originForPath(ctx, snap.real_path) != "Mod") return;
+  ctx->vacated_mod_files[normalizeForLookup(relative)] = snap.real_path;
+  if (shouldTracePath(relative)) {
+    std::fprintf(stderr, "[VFS] remember vacated mod file path='%s' real='%s'\n",
+                 relative.c_str(), snap.real_path.c_str());
+  }
+}
+
+// True when `target` can be written like an in-place mod file: its folder is
+// writable, and an existing file there is writable too (read-only mod files
+// keep falling back to staging, as in mo2_open).
+bool canRestoreTo(const std::string& target)
+{
+  const fs::path parent = fs::path(target).parent_path();
+  if (parent.empty() || access(parent.c_str(), W_OK) != 0) return false;
+  return access(target.c_str(), F_OK) != 0 || access(target.c_str(), W_OK) == 0;
+}
+
+// Moves `source` over `target`, replacing any file there. One atomic rename
+// when both are on the same filesystem; otherwise copy beside the target and
+// rename the copy into place, so the target is never left half written.
+bool moveFileOver(const std::string& source, const std::string& target,
+                  std::error_code* outError)
+{
+  std::error_code ec;
+  if (::rename(source.c_str(), target.c_str()) == 0) return true;
+  if (errno != EXDEV) {
+    *outError = std::error_code(errno, std::generic_category());
+    return false;
+  }
+  const std::string temp = target + ".fluorine-restore";
+  fs::copy_file(source, temp, fs::copy_options::overwrite_existing, ec);
+  if (!ec) fs::rename(temp, target, ec);
+  if (ec) {
+    std::error_code ignored;
+    fs::remove(temp, ignored);
+    *outError = ec;
+    return false;
+  }
+  fs::remove(source, ec);
+  return true;
 }
 
 std::shared_ptr<VfsRuntimeIndex> runtimeIndex(const Mo2FsContext* ctx)
@@ -3038,7 +3106,27 @@ void mo2_create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode
 
   std::string realPath;
   std::error_code createError;
-  int fd = ctx->overwrite->createFile(relative, mode, &realPath, &createError);
+  int fd = -1;
+  // A file created where a mod file was deleted earlier this mount goes back
+  // into that mod, like USVFS.
+  if (!preCreateSnap.found) {
+    auto vacated = ctx->vacated_mod_files.find(normalizeForLookup(relative));
+    if (vacated != ctx->vacated_mod_files.end()) {
+      if (canRestoreTo(vacated->second)) {
+        fd = open(vacated->second.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+                  mode & 07777);
+        if (fd >= 0) realPath = vacated->second;
+      }
+      if (shouldTracePath(relative)) {
+        std::fprintf(stderr, "[VFS] create restore path='%s' real='%s' ok=%d\n",
+                     relative.c_str(), vacated->second.c_str(), fd >= 0 ? 1 : 0);
+      }
+      ctx->vacated_mod_files.erase(vacated);
+    }
+  }
+  if (fd < 0) {
+    fd = ctx->overwrite->createFile(relative, mode, &realPath, &createError);
+  }
   if (fd < 0) {
     const std::string stagingPath = ctx->overwrite->stagingPath(relative);
     std::fprintf(stderr,
@@ -3059,7 +3147,16 @@ void mo2_create(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode
   const auto createdMtime = timePointFromTimespec(createdSt.st_mtim);
   const uint64_t createdSize = static_cast<uint64_t>(createdSt.st_size);
 
-  updateFileNodeKnown(ctx, relative, realPath, "Staging", createdSize, createdMtime);
+  if (shouldTracePath(relative)) {
+    std::fprintf(stderr,
+                 "[VFS] create path='%s' real='%s' replaced=%d prev_real='%s' "
+                 "prev_backing=%d\n",
+                 relative.c_str(), realPath.c_str(), preCreateSnap.found ? 1 : 0,
+                 preCreateSnap.real_path.c_str(), preCreateSnap.is_backing ? 1 : 0);
+  }
+
+  updateFileNodeKnown(ctx, relative, realPath, originForPath(ctx, realPath),
+                      createdSize, createdMtime);
   invalidateDirCache(ctx, parentPath);
   if (!preCreateSnap.found) {
     std::unique_lock lock(ctx->tree_mutex);
@@ -3140,6 +3237,18 @@ void mo2_rename(fuse_req_t req, fuse_ino_t parent, const char* name,
   _t.path = oldRelative + " -> " + newRelative;
 
   const auto oldSnap = snapshotForPath(ctx, oldRelative);
+  const bool traceRename = shouldTracePath(oldRelative) || shouldTracePath(newRelative);
+  if (traceRename) {
+    const auto destSnap = snapshotForPath(ctx, newRelative);
+    std::fprintf(stderr,
+                 "[VFS] rename begin '%s' -> '%s' flags=0x%x src_found=%d "
+                 "src_real='%s' src_backing=%d dest_found=%d dest_real='%s' "
+                 "dest_backing=%d\n",
+                 oldRelative.c_str(), newRelative.c_str(), flags,
+                 oldSnap.found ? 1 : 0, oldSnap.real_path.c_str(),
+                 oldSnap.is_backing ? 1 : 0, destSnap.found ? 1 : 0,
+                 destSnap.real_path.c_str(), destSnap.is_backing ? 1 : 0);
+  }
   if (!oldSnap.found) {
     fuse_reply_err(req, ENOENT);
     return;
@@ -3149,21 +3258,56 @@ void mo2_rename(fuse_req_t req, fuse_ino_t parent, const char* name,
   if (flags & RENAME_NOREPLACE) {
     const auto destSnap = snapshotForPath(ctx, newRelative);
     if (destSnap.found) {
+      if (traceRename) {
+        std::fprintf(stderr, "[VFS] rename noreplace EEXIST '%s' -> '%s'\n",
+                     oldRelative.c_str(), newRelative.c_str());
+      }
       fuse_reply_err(req, EEXIST);
       return;
     }
   }
 
   std::string newRealPath;
+  bool restoredToMod = false;
+
+  // A staged or overwrite file renamed onto the path a mod file was moved away
+  // from this mount goes back into that mod (xEdit's plugin save).
+  if (!oldSnap.is_directory && !oldSnap.is_backing &&
+      originForPath(ctx, oldSnap.real_path) != "Mod") {
+    auto vacated = ctx->vacated_mod_files.find(normalizeForLookup(newRelative));
+    if (vacated != ctx->vacated_mod_files.end()) {
+      const std::string target = vacated->second;
+      ctx->vacated_mod_files.erase(vacated);
+      std::error_code restoreError;
+      const bool destTaken = snapshotForPath(ctx, newRelative).found;
+      if (!destTaken && canRestoreTo(target) &&
+          moveFileOver(oldSnap.real_path, target, &restoreError)) {
+        newRealPath = target;
+        restoredToMod = true;
+      } else if (traceRename) {
+        std::fprintf(stderr,
+                     "[VFS] rename restore skipped '%s' -> '%s' target='%s' "
+                     "dest_taken=%d error='%s'\n",
+                     oldRelative.c_str(), newRelative.c_str(), target.c_str(),
+                     destTaken ? 1 : 0, restoreError.message().c_str());
+      }
+    }
+  }
 
   std::error_code renameError;
-  if (!ctx->overwrite->rename(oldRelative, newRelative, &renameError)) {
+  if (!restoredToMod &&
+      !ctx->overwrite->rename(oldRelative, newRelative, &renameError)) {
     // Source file is not in staging or overwrite — it's a backing (game) file
     // or a mod file. Copy it to staging at the destination path instead of
     // moving the original. This is the VFS equivalent of a rename: the file
     // appears at the new path and disappears from the old path in the virtual
     // view, but we never modify the real game/mod directories.
     if (renameError != std::make_error_code(std::errc::no_such_file_or_directory)) {
+      if (traceRename) {
+        std::fprintf(stderr, "[VFS] rename failed '%s' -> '%s' error=%d message='%s'\n",
+                     oldRelative.c_str(), newRelative.c_str(), renameError.value(),
+                     renameError.message().c_str());
+      }
       fuse_reply_err(req, fuseErrnoFromError(renameError));
       return;
     }
@@ -3179,6 +3323,7 @@ void mo2_rename(fuse_req_t req, fuse_ino_t parent, const char* name,
       } else {
         newRealPath = ctx->overwrite->copyOnWrite(oldSnap.real_path, newRelative);
       }
+      rememberVacatedModFile(ctx, oldRelative, oldSnap);
     } catch (...) {
       std::fprintf(stderr, "[VFS] rename COW failed: '%s' -> '%s'\n",
                    oldRelative.c_str(), newRelative.c_str());
@@ -3208,7 +3353,7 @@ void mo2_rename(fuse_req_t req, fuse_ino_t parent, const char* name,
         newRealPath = fs::exists(staged) ? staged : over;
       }
       ctx->tree->root.insertFile(splitPath(newRelative), newRealPath, oldSnap.size,
-                                 oldSnap.mtime, "Staging");
+                                 oldSnap.mtime, originForPath(ctx, newRealPath));
     }
     invalidateNodeCache(ctx, newRelative);
   }
@@ -3247,7 +3392,16 @@ void mo2_rename(fuse_req_t req, fuse_ino_t parent, const char* name,
   }
 
   markCatalogDirty(ctx, oldRelative);
-  markCatalogDirty(ctx, newRelative);
+  markCatalogDirty(ctx, newRelative, newRealPath);
+
+  if (traceRename) {
+    std::fprintf(stderr, "[VFS] rename done '%s' -> '%s' mode=%s new_real='%s'\n",
+                 oldRelative.c_str(), newRelative.c_str(),
+                 restoredToMod  ? "restored-to-mod"
+                 : renameError ? "copy-to-staging"
+                               : "move-within-staging",
+                 newRealPath.c_str());
+  }
 
   fuse_reply_err(req, 0);
 }
@@ -3590,12 +3744,21 @@ void mo2_unlink(fuse_req_t req, fuse_ino_t parent, const char* name)
 
   const std::string relative = joinPath(parentPath, canonicalChildName(ctx, parentPath, name));
   _t.path = relative;
+  if (shouldTracePath(relative)) {
+    const auto snap = snapshotForPath(ctx, relative);
+    std::fprintf(stderr, "[VFS] unlink path='%s' found=%d real='%s' backing=%d\n",
+                 relative.c_str(), snap.found ? 1 : 0, snap.real_path.c_str(),
+                 snap.is_backing ? 1 : 0);
+  }
   if (!ctx->overwrite->removeFile(relative)) {
     const auto snap = snapshotForPath(ctx, relative);
     if (!snap.found || snap.is_directory) {
       fuse_reply_err(req, snap.found ? EISDIR : ENOENT);
       return;
     }
+    // Mod files are only hidden for this mount; remember where it lived so a
+    // file recreated here goes back into the mod.
+    rememberVacatedModFile(ctx, relative, snap);
   }
 
   fuse_ino_t removedIno = 0;

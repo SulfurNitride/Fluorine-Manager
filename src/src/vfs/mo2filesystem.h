@@ -64,6 +64,13 @@ struct Mo2FsContext
   mutable std::shared_mutex runtime_index_mutex;
   // Serializes catalog generation replacement with runtime namespace writes.
   mutable std::recursive_mutex namespace_mutation_mutex;
+  // Mod files a program renamed away or deleted during this mount: lookup key
+  // of the virtual path -> the real path it came from. A file later created or
+  // renamed onto that virtual path goes back to that real path, as USVFS does.
+  // xEdit saves this way: it renames the original plugin to a backup, then
+  // renames its temp file to the plugin's name. Guarded by
+  // namespace_mutation_mutex.
+  std::unordered_map<std::string, std::string> vacated_mod_files;
 
   std::unique_ptr<InodeTable> inodes;
   mutable std::shared_mutex inode_mutex;

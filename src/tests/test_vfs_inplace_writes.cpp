@@ -175,6 +175,7 @@ public:
     ops.create = mo2_create;
     ops.setattr = mo2_setattr;
     ops.unlink = mo2_unlink;
+    ops.rename = mo2_rename;
     ops.mkdir = mo2_mkdir;
     ops.release = mo2_release;
     ops.releasedir = mo2_releasedir;
@@ -359,6 +360,80 @@ TEST(VfsInPlaceWrites, NewFilesStillGoToStaging)
   vfs.unmount();
   EXPECT_EQ(readText(vfs.staging() / "brand-new.txt"), "hello");
   EXPECT_FALSE(fs::exists(vfs.modA() / "brand-new.txt"));
+}
+
+// xEdit's save, as traced from QuickAutoClean: write a temp file, rename the
+// original plugin into "SSEEdit Backups", then rename the temp file over the
+// plugin's name. USVFS puts the result back in the plugin's mod.
+TEST(VfsInPlaceWrites, XEditSaveReplacesThePluginInItsMod)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  writeText(vfs.modA() / "Plugin.esp", "original");
+  vfs.addModFile(vfs.modA() / "Plugin.esp", "Plugin.esp");
+  MOUNT_OR_SKIP(vfs);
+
+  const fs::path mnt = vfs.mountPoint();
+  ASSERT_TRUE(writeFd(mnt / "Plugin.esp.save.2026_12_15", O_WRONLY | O_CREAT, "cleaned"));
+  ASSERT_EQ(mkdir((mnt / "SSEEdit Backups").c_str(), 0755), 0);
+  ASSERT_EQ(rename((mnt / "Plugin.esp").c_str(),
+                   (mnt / "SSEEdit Backups/Plugin.esp.backup.2026_12_15").c_str()),
+            0);
+  ASSERT_EQ(rename((mnt / "Plugin.esp.save.2026_12_15").c_str(),
+                   (mnt / "Plugin.esp").c_str()),
+            0);
+  EXPECT_EQ(readText(mnt / "Plugin.esp"), "cleaned");
+  EXPECT_EQ(readText(mnt / "SSEEdit Backups/Plugin.esp.backup.2026_12_15"), "original");
+
+  vfs.unmount();
+  EXPECT_EQ(readText(vfs.modA() / "Plugin.esp"), "cleaned");
+  EXPECT_EQ(readText(vfs.staging() / "SSEEdit Backups/Plugin.esp.backup.2026_12_15"),
+            "original");
+  EXPECT_FALSE(fs::exists(vfs.staging() / "Plugin.esp"));
+  EXPECT_FALSE(fs::exists(vfs.staging() / "Plugin.esp.save.2026_12_15"));
+  EXPECT_FALSE(fs::exists(vfs.modA() / "SSEEdit Backups"));
+  EXPECT_TRUE(vfs.dirtyContains(vfs.modA(), "Plugin.esp"));
+}
+
+TEST(VfsInPlaceWrites, FileRecreatedAfterDeleteGoesBackIntoTheMod)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  writeText(vfs.modA() / "SKSE/Plugins/config.json", "old");
+  vfs.addModFile(vfs.modA() / "SKSE/Plugins/config.json", "SKSE/Plugins/config.json");
+  MOUNT_OR_SKIP(vfs);
+
+  const fs::path virt = vfs.mountPoint() / "SKSE/Plugins/config.json";
+  ASSERT_EQ(unlink(virt.c_str()), 0);
+  EXPECT_FALSE(fs::exists(virt));
+  ASSERT_TRUE(writeFd(virt, O_WRONLY | O_CREAT | O_TRUNC, "new"));
+  EXPECT_EQ(readText(virt), "new");
+
+  vfs.unmount();
+  EXPECT_EQ(readText(vfs.modA() / "SKSE/Plugins/config.json"), "new");
+  EXPECT_EQ(countFiles(vfs.staging()), 0u);
+}
+
+TEST(VfsInPlaceWrites, BaseGameFileMovedAwayAndReplacedStaysInStaging)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  writeText(vfs.game() / "Data/Update.esm", "original");
+  vfs.addBackingFile("Data/Update.esm");
+  MOUNT_OR_SKIP(vfs);
+
+  const fs::path mnt = vfs.mountPoint();
+  ASSERT_TRUE(writeFd(mnt / "Data/Update.esm.save.1", O_WRONLY | O_CREAT, "cleaned"));
+  ASSERT_EQ(rename((mnt / "Data/Update.esm").c_str(),
+                   (mnt / "Data/Update.esm.backup.1").c_str()),
+            0);
+  ASSERT_EQ(rename((mnt / "Data/Update.esm.save.1").c_str(),
+                   (mnt / "Data/Update.esm").c_str()),
+            0);
+
+  vfs.unmount();
+  EXPECT_EQ(readText(vfs.game() / "Data/Update.esm"), "original");
+  EXPECT_EQ(readText(vfs.staging() / "Data/Update.esm"), "cleaned");
 }
 
 namespace
