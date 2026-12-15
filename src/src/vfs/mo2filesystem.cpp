@@ -4370,7 +4370,12 @@ void mo2_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence,
 void mo2_getxattr(fuse_req_t req, fuse_ino_t /*ino*/, const char* /*name*/,
                   size_t /*size*/)
 {
-  fuse_reply_err(req, ENODATA);
+  // No file here carries extended attributes. Wine reads its DOS-attribute
+  // xattr on every attribute query and for every entry it enumerates, which
+  // was hundreds of thousands of round trips per game launch. ENOSYS makes the
+  // kernel answer EOPNOTSUPP itself for the rest of the mount, and Wine treats
+  // that exactly like ENODATA.
+  fuse_reply_err(req, ENOSYS);
 }
 
 void mo2_listxattr(fuse_req_t req, fuse_ino_t /*ino*/, size_t size)
