@@ -7,8 +7,11 @@
 
 #include <QDragEnterEvent>
 #include <QLabel>
+#include <QMap>
+#include <QTimer>
 #include <QTreeView>
 
+#include "modlistcolumnlayout.h"
 #include "modlistsortproxy.h"
 #include "qtgroupingproxy.h"
 #include "viewmarkingscrollbar.h"
@@ -62,6 +65,14 @@ public:
   //
   void restoreState(const Settings& s);
   void saveState(Settings& s) const;
+
+  // fit every column the user has not sized by hand to its contents
+  //
+  void fitColumnsToContents();
+
+  // back to Mod Name, Conflicts and Priority, sorted by priority
+  //
+  void resetColumnLayout();
 
   // check if collapsible separators are currently used
   //
@@ -328,9 +339,15 @@ private:  // private functions
   // current one (e.g. when changing the sort column)
   //
   void updateGroupByProxy();
-  void applyDefaultHeaderState();
-  void forceHeaderVisibilityRefresh();
   void syncColumnVisibilityFromHeader();
+
+  // column layout, saved as soon as the user changes it
+  //
+  void showHeaderMenu(const QPoint& pos);
+  void applyColumnLayout(const ModListColumnLayout& layout);
+  ModListColumnLayout currentColumnLayout() const;
+  void scheduleColumnSave();
+  void saveColumnLayout() const;
 
 public:  // member variables
   OrganizerCore* m_core{nullptr};
@@ -352,9 +369,17 @@ public:  // member variables
   // losing them on model reset
   std::map<QAbstractItemModel*, std::set<QString>> m_collapsed;
 
-  // guard: suppresses updateGroupByProxy() during header state restoration
-  // to prevent setSourceModel() from resetting column visibility
-  bool m_restoringHeaderState = false;
+  // columns the user sized by hand; the others follow their contents
+  QMap<int, int> m_manualWidths;
+  // false until restoreState() has applied the saved layout, so the defaults
+  // applied while the window is built never overwrite it
+  bool m_columnsRestored = false;
+  // the layout last applied or chosen by the user
+  ModListColumnLayout m_columnLayout;
+  // the header lost its columns during a model swap; reapply m_columnLayout
+  bool m_columnsLost = false;
+  QTimer m_saveColumnsTimer;
+  QTimer m_fitColumnsTimer;
 
   MarkerInfos m_markers;
   ViewMarkingScrollBar* m_scrollbar;

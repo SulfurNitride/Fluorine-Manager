@@ -56,22 +56,84 @@ protected:
   }
 };
 
-TEST_F(ResizableHeaderTest, StretchColumnCanBeDraggedAndSavedAsAManualWidth)
+TEST_F(ResizableHeaderTest, StretchColumnDividerResizesItsNeighbourAndKeepsFilling)
 {
-  const int before = header->sectionSize(0);
   const int other = header->sectionSize(1);
   QTest::mouseMove(header->viewport(), edge(0));
   EXPECT_EQ(header->viewport()->cursor().shape(), Qt::SplitHCursor);
   drag(0, -80);
-  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Interactive);
-  EXPECT_LT(header->sectionSize(0), before - 60);
-  EXPECT_EQ(header->sectionSize(1), other);
-  const int manual = header->sectionSize(0);
+  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Stretch);
+  EXPECT_EQ(header->sectionResizeMode(1), QHeaderView::Interactive);
+  EXPECT_GT(header->sectionSize(1), other + 60);
+  // the stretched column still takes the remaining room: no empty space
+  EXPECT_EQ(header->length(), header->viewport()->width());
+  const int manual = header->sectionSize(1);
   const auto saved = header->saveState();
-  header->setSectionResizeMode(0, QHeaderView::Stretch);
+  header->resizeSection(1, 50);
   ASSERT_TRUE(header->restoreState(saved));
-  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Interactive);
-  EXPECT_EQ(header->sectionSize(0), manual);
+  EXPECT_EQ(header->sectionSize(1), manual);
+}
+
+TEST_F(ResizableHeaderTest, ResizeCallbackReportsDragsAndFits)
+{
+  std::vector<std::pair<int, bool>> calls;
+  header->setResizeCallback([&](int section, bool manual) {
+    calls.emplace_back(section, manual);
+  });
+  drag(1, -30);
+  QTest::mouseDClick(header->viewport(), Qt::LeftButton, Qt::NoModifier, edge(0));
+  ASSERT_EQ(calls.size(), 2u);
+  EXPECT_EQ(calls[0], std::make_pair(2, true));
+  EXPECT_EQ(calls[1], std::make_pair(1, false));
+}
+
+TEST_F(ResizableHeaderTest, DividerAfterStretchGrowsTheColumnBeyondIt)
+{
+  // Conflicts | Priority divider dragged left: Priority grows, Conflicts
+  // keeps its width and Mod Name gives up the room.
+  const int name      = header->sectionSize(0);
+  const int conflicts = header->sectionSize(1);
+  const int priority  = header->sectionSize(2);
+  drag(1, -40);
+  EXPECT_EQ(header->sectionSize(0), name - 40);
+  EXPECT_EQ(header->sectionSize(1), conflicts);
+  EXPECT_EQ(header->sectionSize(2), priority + 40);
+  EXPECT_EQ(header->length(), header->viewport()->width());
+}
+
+TEST_F(ResizableHeaderTest, FinalDividerIsInertWhenAColumnStretches)
+{
+  const int priority = header->sectionSize(2);
+  const QPoint from(header->viewport()->rect().right() - 3, header->height() / 2);
+  QTest::mouseMove(header->viewport(), from);
+  EXPECT_NE(header->viewport()->cursor().shape(), Qt::SplitHCursor);
+  drag(2, -60);
+  EXPECT_EQ(header->sectionSize(2), priority);
+}
+
+TEST_F(ResizableHeaderTest, NoPointNearTheFinalEdgeResizesTheLastColumn)
+{
+  FluorineTheme::apply(&tree);
+  tree.setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+  header->setSortIndicatorShown(true);
+  header->setSortIndicator(2, Qt::AscendingOrder);
+  QApplication::processEvents();
+  const int priority = header->sectionSize(2);
+  const int right    = header->viewport()->rect().right();
+  for (int x = right - 24; x <= right + 2; ++x) {
+    const QPoint from(x, header->height() / 2);
+    QTest::mouseMove(header->viewport(), from);
+    if (x > right - 12) {
+      EXPECT_NE(header->cursor().shape(), Qt::SplitHCursor) << "x = " << x;
+      EXPECT_NE(header->viewport()->cursor().shape(), Qt::SplitHCursor) << "x = " << x;
+    }
+    QTest::mousePress(header->viewport(), Qt::LeftButton, Qt::NoModifier, from);
+    QTest::mouseMove(header->viewport(), from - QPoint(60, 0));
+    QTest::mouseRelease(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                        from - QPoint(60, 0));
+    QApplication::processEvents();
+    ASSERT_EQ(header->sectionSize(2), priority) << "x = " << x << " of " << right;
+  }
 }
 
 TEST_F(ResizableHeaderTest, HeadingClicksKeepAutomaticSizingAndClickSignals)
@@ -88,38 +150,56 @@ TEST_F(ResizableHeaderTest, HeadingClicksKeepAutomaticSizingAndClickSignals)
   EXPECT_GT(header->sectionSize(0), before);
 }
 
-TEST_F(ResizableHeaderTest, DoubleClickFitsTheFormerlyStretchedColumn)
+TEST_F(ResizableHeaderTest, EveryPointOfTheLastHeadingIsClickable)
 {
-  const int before = header->sectionSize(0);
+  QSignalSpy clicked(header, &QHeaderView::sectionClicked);
+  const int start = header->sectionViewportPosition(2);
+  const int grip  = 8;
+  for (int x = start + grip + 1; x < start + header->sectionSize(2) - grip; x += 7) {
+    clicked.clear();
+    QTest::mouseClick(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      QPoint(x, header->height() / 2));
+    ASSERT_EQ(clicked.count(), 1) << "x = " << x;
+    EXPECT_EQ(clicked.front().front().toInt(), 2);
+  }
+}
+
+TEST_F(ResizableHeaderTest, DoubleClickOnStretchDividerFitsItsNeighbour)
+{
+  header->resizeSection(1, 300);
   QSignalSpy fitted(header, &QHeaderView::sectionHandleDoubleClicked);
   QTest::mouseDClick(header->viewport(), Qt::LeftButton, Qt::NoModifier, edge(0));
   QApplication::processEvents();
-  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Interactive);
+  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Stretch);
   ASSERT_EQ(fitted.count(), 1);
-  EXPECT_EQ(fitted.front().front().toInt(), 0);
-  EXPECT_LT(header->sectionSize(0), before);
+  EXPECT_EQ(fitted.front().front().toInt(), 1);
+  EXPECT_LT(header->sectionSize(1), 300);
 }
 
 TEST_F(ResizableHeaderTest, ReorderedAndHiddenSectionsKeepTheirCorrectHandles)
 {
   header->hideSection(1);
   header->moveSection(header->visualIndex(2), 0);
-  const int before = header->sectionSize(0);
-  drag(0, -60);
-  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Interactive);
-  EXPECT_LT(header->sectionSize(0), before - 40);
+  const int before = header->sectionSize(2);
+  drag(2, 60);
+  EXPECT_GT(header->sectionSize(2), before + 40);
+  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Stretch);
   EXPECT_TRUE(header->isSectionHidden(1));
   EXPECT_EQ(header->logicalIndex(0), 2);
+  // Mod Name is now last: its outer divider has nothing to give room to
+  const int name = header->sectionSize(0);
+  drag(0, -60);
+  EXPECT_EQ(header->sectionSize(0), name);
 }
 
 TEST_F(ResizableHeaderTest, RightToLeftHandlesResizeTheCorrectColumn)
 {
   tree.setLayoutDirection(Qt::RightToLeft);
   QApplication::processEvents();
-  const int before = header->sectionSize(0);
+  const int before = header->sectionSize(1);
   drag(0, 70);
-  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Interactive);
-  EXPECT_LT(header->sectionSize(0), before - 50);
+  EXPECT_EQ(header->sectionResizeMode(0), QHeaderView::Stretch);
+  EXPECT_GT(header->sectionSize(1), before + 50);
 }
 
 TEST_F(ResizableHeaderTest, ImplicitLastSectionStretchCanBeReleased)

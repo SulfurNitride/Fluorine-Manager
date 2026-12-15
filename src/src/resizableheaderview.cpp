@@ -19,6 +19,15 @@ int ResizableHeaderView::lastVisibleSection() const
   return -1;
 }
 
+int ResizableHeaderView::nextVisibleSection(int section) const
+{
+  for (int visual = visualIndex(section) + 1; visual < count(); ++visual) {
+    const int next = logicalIndex(visual);
+    if (!isSectionHidden(next)) return next;
+  }
+  return -1;
+}
+
 int ResizableHeaderView::handleSectionAt(int x) const
 {
   const int margin = style()->pixelMetric(QStyle::PM_HeaderGripMargin, nullptr, this);
@@ -36,12 +45,36 @@ int ResizableHeaderView::handleSectionAt(int x) const
   return -1;
 }
 
-bool ResizableHeaderView::canResize(int section) const
+int ResizableHeaderView::stretchSection() const
 {
-  if (section < 0) return false;
-  return sectionResizeMode(section) == QHeaderView::Interactive ||
-         sectionResizeMode(section) == QHeaderView::Stretch ||
-         (stretchLastSection() && section == lastVisibleSection());
+  for (int visual = 0; visual < count(); ++visual) {
+    const int section = logicalIndex(visual);
+    if (!isSectionHidden(section) && sectionResizeMode(section) == QHeaderView::Stretch)
+      return section;
+  }
+  return -1;
+}
+
+ResizableHeaderView::Target ResizableHeaderView::resizeTarget(int handle) const
+{
+  if (handle < 0) return {};
+  const auto resizable = [this](int section) {
+    return section >= 0 && (sectionResizeMode(section) == QHeaderView::Interactive ||
+                            sectionResizeMode(section) == QHeaderView::ResizeToContents);
+  };
+
+  // With a stretched section, everything after it is pinned to the far edge of
+  // the header. A divider there resizes the section on its far side, so the
+  // divider follows the pointer, and the final divider does nothing at all.
+  if (const int stretch = stretchSection();
+      stretch >= 0 && visualIndex(handle) >= visualIndex(stretch)) {
+    const int next = nextVisibleSection(handle);
+    return resizable(next) ? Target{next, true} : Target{};
+  }
+
+  if (resizable(handle)) return {handle, false};
+  if (stretchLastSection() && handle == lastVisibleSection()) return {handle, false};
+  return {};
 }
 
 void ResizableHeaderView::enableManualResize(int section)
@@ -55,27 +88,31 @@ void ResizableHeaderView::enableManualResize(int section)
 
 void ResizableHeaderView::dragSection(QMouseEvent* event)
 {
-  if (m_DragSection >= count() || isSectionHidden(m_DragSection)) {
-    m_DragSection = -1;
+  if (m_Drag.section >= count() || isSectionHidden(m_Drag.section)) {
+    m_Drag = {};
     return;
   }
   int distance = qRound(event->globalPosition().x() - m_DragStart);
   if (isRightToLeft()) distance = -distance;
-  resizeSection(m_DragSection,
+  if (m_Drag.inverse) distance = -distance;
+  resizeSection(m_Drag.section,
                 qBound(minimumSectionSize(), m_DragWidth + distance,
                        maximumSectionSize()));
 }
 
 void ResizableHeaderView::mouseMoveEvent(QMouseEvent* event)
 {
-  if (m_DragSection >= 0) {
+  if (m_Drag.section >= 0) {
     dragSection(event);
     event->accept();
     return;
   }
   QHeaderView::mouseMoveEvent(event);
   if (event->buttons() == Qt::NoButton) {
-    if (canResize(handleSectionAt(qRound(event->position().x()))))
+    // QHeaderView sets its own resize cursor on the header widget, which the
+    // viewport inherits. Only our hit test decides which dividers can move.
+    unsetCursor();
+    if (resizeTarget(handleSectionAt(qRound(event->position().x()))).section >= 0)
       viewport()->setCursor(Qt::SplitHCursor);
     else
       viewport()->unsetCursor();
@@ -84,15 +121,21 @@ void ResizableHeaderView::mouseMoveEvent(QMouseEvent* event)
 
 void ResizableHeaderView::mousePressEvent(QMouseEvent* event)
 {
-  const int section = handleSectionAt(qRound(event->position().x()));
-  if (event->button() == Qt::LeftButton && canResize(section)) {
+  const int handle  = handleSectionAt(qRound(event->position().x()));
+  const auto target = resizeTarget(handle);
+  if (event->button() == Qt::LeftButton && handle >= 0 && target.section < 0) {
+    // An inert divider: keep QHeaderView from resizing it on its own terms.
+    event->accept();
+    return;
+  }
+  if (event->button() == Qt::LeftButton && target.section >= 0) {
     // Releasing last-section stretch can change the horizontal scroll offset.
     // Retain the section and pointer position instead of asking Qt to hit-test
     // the moved divider again after the geometry changes.
-    m_DragSection = section;
-    m_DragWidth = sectionSize(section);
+    m_Drag      = target;
+    m_DragWidth = sectionSize(target.section);
     m_DragStart = event->globalPosition().x();
-    enableManualResize(section);
+    enableManualResize(target.section);
     viewport()->setCursor(Qt::SplitHCursor);
     event->accept();
     return;
@@ -102,10 +145,12 @@ void ResizableHeaderView::mousePressEvent(QMouseEvent* event)
 
 void ResizableHeaderView::mouseReleaseEvent(QMouseEvent* event)
 {
-  if (event->button() == Qt::LeftButton && m_DragSection >= 0) {
+  if (event->button() == Qt::LeftButton && m_Drag.section >= 0) {
     dragSection(event);
-    m_DragSection = -1;
+    const int section = m_Drag.section;
+    m_Drag            = {};
     event->accept();
+    if (m_Callback) m_Callback(section, true);
     return;
   }
   QHeaderView::mouseReleaseEvent(event);
@@ -113,12 +158,18 @@ void ResizableHeaderView::mouseReleaseEvent(QMouseEvent* event)
 
 void ResizableHeaderView::mouseDoubleClickEvent(QMouseEvent* event)
 {
-  const int section = handleSectionAt(qRound(event->position().x()));
-  if (event->button() == Qt::LeftButton && canResize(section)) {
-    m_DragSection = -1;
-    enableManualResize(section);
-    emit sectionHandleDoubleClicked(section);
+  const int handle  = handleSectionAt(qRound(event->position().x()));
+  const auto target = resizeTarget(handle);
+  if (event->button() == Qt::LeftButton && handle >= 0 && target.section < 0) {
     event->accept();
+    return;
+  }
+  if (event->button() == Qt::LeftButton && target.section >= 0) {
+    m_Drag = {};
+    enableManualResize(target.section);
+    emit sectionHandleDoubleClicked(target.section);
+    event->accept();
+    if (m_Callback) m_Callback(target.section, false);
     return;
   }
   QHeaderView::mouseDoubleClickEvent(event);

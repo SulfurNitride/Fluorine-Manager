@@ -40,15 +40,38 @@ using namespace MOShared;
 
 namespace
 {
-constexpr std::array MainModColumns{ModList::COL_NAME, ModList::COL_CONFLICTFLAGS,
-    ModList::COL_FLAGS, ModList::COL_CATEGORY, ModList::COL_VERSION,
-    ModList::COL_PRIORITY, ModList::COL_NOTES};
+static_assert(ModList::COL_NAME == 0 && ModList::COL_CONFLICTFLAGS == 1 &&
+                  ModList::COL_PRIORITY == 11 && ModList::COL_LASTCOLUMN == 12,
+              "update the persisted column keys in modlistcolumnlayout.cpp");
 
-bool isMainModColumn(int column)
+// Checking a column in the header menu toggles it without closing the menu, so
+// several columns can be chosen in one go.
+class KeepMenuOpenFilter final : public QObject
 {
-  return std::find(MainModColumns.begin(), MainModColumns.end(), column) !=
-         MainModColumns.end();
-}
+public:
+  using QObject::QObject;
+
+  bool eventFilter(QObject* watched, QEvent* event) override
+  {
+    auto* menu      = qobject_cast<QMenu*>(watched);
+    QAction* action = nullptr;
+    if (menu == nullptr) return false;
+    if (event->type() == QEvent::MouseButtonRelease) {
+      const auto* mouse = static_cast<QMouseEvent*>(event);
+      if (mouse->button() == Qt::LeftButton)
+        action = menu->actionAt(mouse->position().toPoint());
+    } else if (event->type() == QEvent::KeyPress) {
+      const int key = static_cast<QKeyEvent*>(event)->key();
+      if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Space)
+        action = menu->activeAction();
+    }
+    if (action == nullptr || !action->isCheckable() || !action->isEnabled())
+      return false;
+    action->trigger();
+    menu->update();
+    return true;
+  }
+};
 } // namespace
 
 // delegate to remove indentation for mods when using collapsible
@@ -157,24 +180,30 @@ ModListView::ModListView(QWidget* parent)
       m_markers{{}, {}, {}, {}, {}, {}},
       m_scrollbar(new ModListViewMarkingScrollBar(this))
 {
-  setHeader(new ResizableHeaderView(this));
+  auto* resizableHeader = new ResizableHeaderView(this);
+  setHeader(resizableHeader);
   setVerticalScrollBar(m_scrollbar);
   header()->setSectionsMovable(true);
   header()->setContextMenuPolicy(Qt::CustomContextMenu);
-  connect(header(), &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
-    if (!model()) return;
-    QMenu menu(this);
-    for (const auto column : MainModColumns) {
-      if (column == ModList::COL_NAME) continue;
-      auto* action = menu.addAction(model()->headerData(column, Qt::Horizontal).toString());
-      action->setCheckable(true);
-      action->setChecked(!header()->isSectionHidden(column));
-      connect(action, &QAction::toggled, this, [this, column](bool checked) {
-        header()->setSectionHidden(column, !checked);
-      });
-    }
-    menu.exec(header()->viewport()->mapToGlobal(pos));
+  connect(header(), &QWidget::customContextMenuRequested, this,
+          &ModListView::showHeaderMenu);
+  resizableHeader->setResizeCallback([this](int section, bool manual) {
+    if (manual)
+      m_manualWidths.insert(section, header()->sectionSize(section));
+    else
+      m_manualWidths.remove(section);
+    scheduleColumnSave();
   });
+
+  m_saveColumnsTimer.setInterval(400);
+  m_saveColumnsTimer.setSingleShot(true);
+  connect(&m_saveColumnsTimer, &QTimer::timeout, this, [this] {
+    saveColumnLayout();
+  });
+  m_fitColumnsTimer.setInterval(0);
+  m_fitColumnsTimer.setSingleShot(true);
+  connect(&m_fitColumnsTimer, &QTimer::timeout, this,
+          &ModListView::fitColumnsToContents);
   setAutoExpandDelay(750);
 
   setItemDelegate(new ModListStyledItemDelegate(this));
@@ -720,10 +749,6 @@ bool ModListView::toggleSelectionState()
 
 void ModListView::updateGroupByProxy()
 {
-  if (m_restoringHeaderState) {
-    return;
-  }
-
   int groupIndex      = ui.groupBy->currentIndex();
   auto* previousModel = m_sortProxy->sourceModel();
 
@@ -765,53 +790,154 @@ void ModListView::updateGroupByProxy()
   }
 }
 
-void ModListView::applyDefaultHeaderState()
-{
-  // hide these columns by default
-  header()->setSectionHidden(ModList::COL_AUTHOR, true);
-  header()->setSectionHidden(ModList::COL_CONTENT, true);
-  header()->setSectionHidden(ModList::COL_MODID, true);
-  header()->setSectionHidden(ModList::COL_UPLOADER, true);
-  header()->setSectionHidden(ModList::COL_GAME, true);
-  header()->setSectionHidden(ModList::COL_INSTALLTIME, true);
-  header()->setSectionHidden(ModList::COL_NOTES, true);
-
-  // resize mod list to fit content
-  for (int i = 0; i < header()->count(); ++i) {
-    header()->setSectionResizeMode(i, QHeaderView::ResizeToContents);
-  }
-
-  header()->setSectionResizeMode(ModList::COL_NAME, QHeaderView::Stretch);
-}
-
-void ModListView::forceHeaderVisibilityRefresh()
-{
-  // restoreState() does not reliably emit resize/visibility signals for each
-  // section, so force our proxy's visible-column bookkeeping to catch up.
-  for (int column = 0; column <= ModList::COL_LASTCOLUMN; ++column) {
-    const int sectionSize = header()->sectionSize(column);
-    header()->resizeSection(column, sectionSize + 1);
-    header()->resizeSection(column, sectionSize);
-  }
-}
-
 void ModListView::syncColumnVisibilityFromHeader()
 {
-  if (m_sortProxy == nullptr || m_restoringHeaderState) {
+  if (m_sortProxy == nullptr) {
     return;
   }
 
-  // Saved MO2 layouts may still contain retired display columns. Keep the
-  // model's indices and metadata intact, but do not restore those columns.
   const QSignalBlocker blocker(header());
   header()->setSectionHidden(ModList::COL_NAME, false);
   for (int column = 0; column <= ModList::COL_LASTCOLUMN; ++column) {
-    if (!isMainModColumn(column)) {
-      header()->setSectionHidden(column, true);
-    }
     m_sortProxy->setColumnVisible(
         column, !header()->isSectionHidden(column) && header()->sectionSize(column) > 0);
   }
+}
+
+void ModListView::showHeaderMenu(const QPoint& pos)
+{
+  if (model() == nullptr) {
+    return;
+  }
+
+  QMenu menu(this);
+  menu.installEventFilter(new KeepMenuOpenFilter(&menu));
+  for (int column = 0; column <= ModList::COL_LASTCOLUMN; ++column) {
+    if (column == ModList::COL_NAME) {
+      continue;
+    }
+    auto* action =
+        menu.addAction(model()->headerData(column, Qt::Horizontal).toString());
+    action->setCheckable(true);
+    action->setChecked(!header()->isSectionHidden(column));
+    connect(action, &QAction::toggled, this, [this, column](bool checked) {
+      header()->setSectionHidden(column, !checked);
+      if (checked && !m_manualWidths.contains(column)) {
+        resizeColumnToContents(column);
+      }
+      syncColumnVisibilityFromHeader();
+      scheduleColumnSave();
+    });
+  }
+  menu.addSeparator();
+  connect(menu.addAction(tr("Reset columns")), &QAction::triggered, this,
+          &ModListView::resetColumnLayout);
+  menu.exec(header()->viewport()->mapToGlobal(pos));
+}
+
+void ModListView::applyColumnLayout(const ModListColumnLayout& layout)
+{
+  auto* h = header();
+  if (h->count() == 0) {
+    return;
+  }
+
+  m_columnsRestored = false;
+  h->setStretchLastSection(false);
+
+  // Sort first: switching to or from the separator proxy swaps source models.
+  const int sortColumn = layout.sortColumn >= 0 && layout.sortColumn < h->count()
+                             ? layout.sortColumn
+                             : int(ModList::COL_PRIORITY);
+  sortByColumn(sortColumn, layout.sortOrder);
+
+  for (int visual = 0; visual < layout.order.size() && visual < h->count(); ++visual) {
+    const int column = layout.order[visual];
+    if (column < 0 || column >= h->count()) {
+      continue;
+    }
+    if (const int from = h->visualIndex(column); from != visual) {
+      h->moveSection(from, visual);
+    }
+  }
+
+  m_manualWidths.clear();
+  for (int column = 0; column < h->count(); ++column) {
+    if (column == ModList::COL_NAME) {
+      // Mod Name takes whatever room the other columns leave, so the header
+      // never ends in empty space.
+      h->setSectionHidden(column, false);
+      h->setSectionResizeMode(column, QHeaderView::Stretch);
+      continue;
+    }
+    h->setSectionHidden(column, layout.hidden.contains(column));
+    h->setSectionResizeMode(column, QHeaderView::Interactive);
+    if (const int width = layout.widths.value(column); width > 0) {
+      m_manualWidths.insert(column, width);
+      h->resizeSection(column, width);
+    }
+  }
+
+  syncColumnVisibilityFromHeader();
+  fitColumnsToContents();
+  // fit again once the mod list has been laid out with its rows
+  m_fitColumnsTimer.start();
+  m_columnLayout    = layout;
+  m_columnsRestored = true;
+}
+
+ModListColumnLayout ModListView::currentColumnLayout() const
+{
+  ModListColumnLayout layout;
+  const auto* h = header();
+  for (int visual = 0; visual < h->count(); ++visual) {
+    const int column = h->logicalIndex(visual);
+    layout.order.append(column);
+    if (h->isSectionHidden(column)) {
+      layout.hidden.insert(column);
+    }
+  }
+  for (auto it = m_manualWidths.begin(); it != m_manualWidths.end(); ++it) {
+    const int width = h->isSectionHidden(it.key()) ? it.value() : h->sectionSize(it.key());
+    if (width > 0) {
+      layout.widths.insert(it.key(), width);
+    }
+  }
+  layout.sortColumn = h->sortIndicatorSection();
+  layout.sortOrder  = h->sortIndicatorOrder();
+  return layout;
+}
+
+void ModListView::scheduleColumnSave()
+{
+  if (m_columnsRestored) {
+    m_columnLayout = currentColumnLayout();
+    m_saveColumnsTimer.start();
+  }
+}
+
+void ModListView::saveColumnLayout() const
+{
+  if (m_core == nullptr || !m_columnsRestored) {
+    return;
+  }
+  m_core->settings().geometry().setModListColumns(currentColumnLayout().toJson());
+}
+
+void ModListView::fitColumnsToContents()
+{
+  for (int column = 0; column < header()->count(); ++column) {
+    if (column != ModList::COL_NAME && !header()->isSectionHidden(column) &&
+        !m_manualWidths.contains(column)) {
+      resizeColumnToContents(column);
+    }
+  }
+}
+
+void ModListView::resetColumnLayout()
+{
+  applyColumnLayout(ModListColumnLayout::defaults());
+  saveColumnLayout();
 }
 
 void ModListView::setup(OrganizerCore& core, CategoryFactory& factory, MainWindow* mw,
@@ -887,6 +1013,7 @@ void ModListView::setup(OrganizerCore& core, CategoryFactory& factory, MainWindo
   connect(m_sortProxy, &ModList::modelReset, [=, this] {
     refreshExpandedItems();
     updateModCount();
+    m_fitColumnsTimer.start();
   });
 
   // update the proxy when changing the sort column/direction and the group
@@ -925,10 +1052,31 @@ void ModListView::setup(OrganizerCore& core, CategoryFactory& factory, MainWindo
 
   connect(header(), &QHeaderView::sortIndicatorChanged, [=, this](int, Qt::SortOrder) {
     verticalScrollBar()->repaint();
+    scheduleColumnSave();
+  });
+  connect(header(), &QHeaderView::sectionMoved, this, [this] {
+    scheduleColumnSave();
+  });
+  // A model swap that briefly drops the columns makes QHeaderView forget their
+  // order, visibility and widths. Put the user's layout back when they return.
+  connect(header(), &QHeaderView::sectionCountChanged, this, [this](int, int count) {
+    if (count == 0 && m_columnsRestored) {
+      m_columnsRestored = false;
+      m_columnsLost     = true;
+    } else if (count > 0 && m_columnsLost) {
+      m_columnsLost = false;
+      QTimer::singleShot(0, this, [this] {
+        applyColumnLayout(m_columnLayout);
+      });
+    }
   });
   connect(header(), &QHeaderView::sectionResized,
           [=, this](int logicalIndex, int oldSize, int newSize) {
             m_sortProxy->setColumnVisible(logicalIndex, newSize != 0);
+            if (newSize > 0 && m_manualWidths.contains(logicalIndex)) {
+              m_manualWidths[logicalIndex] = newSize;
+              scheduleColumnSave();
+            }
           });
   connect(header(), &QHeaderView::geometriesChanged, [=, this] {
     syncColumnVisibilityFromHeader();
@@ -1008,28 +1156,14 @@ void ModListView::setup(OrganizerCore& core, CategoryFactory& factory, MainWindo
 
 void ModListView::restoreState(const Settings& s)
 {
-  // Restore groupBy BEFORE header state: changing the groupBy combo triggers
-  // updateGroupByProxy() which replaces the sort proxy's source model, resetting
-  // the header.  By setting it first, the model is stable when header state
-  // (column visibility, widths, order) is restored.
+  // Restore groupBy BEFORE the columns: changing the groupBy combo replaces the
+  // sort proxy's source model, so the columns are applied to the final model.
   s.widgets().restoreIndex(ui.groupBy);
 
-  m_restoringHeaderState = true;
-  const bool headerRestored = s.geometry().restoreState(header());
-  m_restoringHeaderState = false;
-  if (headerRestored) {
-    forceHeaderVisibilityRefresh();
-  } else {
-    applyDefaultHeaderState();
-  }
-
-  // prevent the name-column from being hidden
-  header()->setSectionHidden(ModList::COL_NAME, false);
-  syncColumnVisibilityFromHeader();
-
-  if (!isMainModColumn(header()->sortIndicatorSection())) {
-    sortByColumn(ModList::COL_PRIORITY, Qt::AscendingOrder);
-  }
+  // Layouts from QHeaderView::saveState() are no longer read: they broke
+  // whenever columns changed and reset users to unexpected columns.
+  applyColumnLayout(ModListColumnLayout::fromJson(s.geometry().modListColumns())
+                        .value_or(ModListColumnLayout::defaults()));
 
   s.widgets().restoreTreeExpandState(this);
 
@@ -1038,7 +1172,9 @@ void ModListView::restoreState(const Settings& s)
 
 void ModListView::saveState(Settings& s) const
 {
-  s.geometry().saveState(header());
+  if (m_columnsRestored) {
+    s.geometry().setModListColumns(currentColumnLayout().toJson());
+  }
 
   s.widgets().saveIndex(ui.groupBy);
   s.widgets().saveTreeExpandState(this);

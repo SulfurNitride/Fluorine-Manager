@@ -100,6 +100,7 @@ void FluorineTheme::apply(QWidget* surface, bool compact)
       padding: 7px 8px; font-weight: 600;
     }
     QHeaderView::section:hover { background: %3; border-right-color: %6; }
+    QHeaderView::section:last, QHeaderView::section:only-one { border-right: none; }
     QTabWidget::pane { border: none; }
     QSplitter::handle { background: %2; }
     QSplitter::handle:horizontal {

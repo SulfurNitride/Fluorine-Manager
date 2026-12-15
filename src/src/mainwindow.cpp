@@ -862,13 +862,7 @@ void MainWindow::updateWindowTitle(const APIUserAccount& user)
 
 void MainWindow::resizeLists(bool pluginListCustom)
 {
-  // ensure the columns aren't so small you can't see them any more
-  for (int i = 0; i < ui->modList->header()->count(); ++i) {
-    if (ui->modList->header()->sectionSize(i) < 10) {
-      ui->modList->header()->resizeSection(i, 10);
-    }
-  }
-
+  // the mod list sizes its own columns, see ModListView::restoreState()
   if (!pluginListCustom) {
     // Keep names readable in the default layout. Metadata remains available
     // through the plugin header's column menu and saved layouts are untouched.
@@ -893,19 +887,7 @@ void MainWindow::resizeLists(bool pluginListCustom)
 
 void MainWindow::allowListResize()
 {
-  const bool stretchModNames = ui->modList->header()->sectionResizeMode(
-      ModList::COL_NAME) == QHeaderView::Stretch;
-  // allow resize on mod list
-  for (int i = 0; i < ui->modList->header()->count(); ++i) {
-    ui->modList->header()->setSectionResizeMode(i, QHeaderView::Interactive);
-  }
-  // Retain the saved last-section stretch setting. Re-enabling it for a
-  // custom layout would undo the user's manual Priority width on every start.
-  if (stretchModNames) {
-    ui->modList->header()->setStretchLastSection(false);
-    ui->modList->header()->setSectionResizeMode(ModList::COL_NAME,
-                                               QHeaderView::Stretch);
-  }
+  // the mod list's columns are always resizable, see ModListView
 
   // allow resize on plugin list
   const bool stretchPluginNames = !m_PluginListCustom ||
@@ -936,7 +918,8 @@ void MainWindow::updateStyle(const QString&)
       view->setFont(newFont);
       view->header()->resizeSections(QHeaderView::ResizeToContents);
     };
-    refresh(ui->modList);
+    ui->modList->setFont(newFont);
+    ui->modList->fitColumnsToContents();
     refresh(ui->espList);
     refresh(ui->dataTree);
     refresh(m_DownloadsTab->view());
@@ -1073,12 +1056,7 @@ void MainWindow::on_actionBalancedListLayout_triggered()
   ui->splitter->setSizes({width * 3 / 5, width * 2 / 5});
   QTimer::singleShot(0, this, &MainWindow::updateHeaderControls);
 
-  auto* modHeader = ui->modList->header();
-  modHeader->setStretchLastSection(false);
-  ui->modList->resizeColumnToContents(ModList::COL_CONFLICTFLAGS);
-  modHeader->setSectionResizeMode(ModList::COL_CONFLICTFLAGS,
-                                  QHeaderView::Interactive);
-  modHeader->setSectionResizeMode(ModList::COL_NAME, QHeaderView::Stretch);
+  ui->modList->fitColumnsToContents();
 
   m_PluginListCustom = false;
   resizeLists(false);
@@ -2396,10 +2374,6 @@ void MainWindow::processUpdates()
   settings.processUpdates(currentVersion, lastVersion);
 
   if (!settings.firstStart()) {
-    if (lastVersion < QVersionNumber(2, 1, 6)) {
-      ui->modList->header()->setSectionHidden(ModList::COL_NOTES, true);
-    }
-
     if (lastVersion < QVersionNumber(2, 2, 1)) {
       // hide new columns by default
       for (int i = DownloadList::COL_MODNAME; i < DownloadList::COL_COUNT; ++i) {

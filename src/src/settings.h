@@ -148,6 +148,12 @@ public:
   QStringList modInfoTabOrder() const;
   void setModInfoTabOrder(const QString& names);
 
+  // the mod list's column layout as JSON (see ModListColumnLayout); empty when
+  // none was saved
+  //
+  QString modListColumns() const;
+  void setModListColumns(const QString& json);
+
   // whether dialogs should be centered on their parent
   //
   bool centerDialogs() const;

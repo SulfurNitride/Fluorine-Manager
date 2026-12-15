@@ -1031,6 +1031,16 @@ void GeometrySettings::setModInfoTabOrder(const QString& names)
   set(m_Settings, "Widgets", "ModInfoTabOrder", names);
 }
 
+QString GeometrySettings::modListColumns() const
+{
+  return get<QString>(m_Settings, "Geometry", "mod_list_columns", QString());
+}
+
+void GeometrySettings::setModListColumns(const QString& json)
+{
+  set(m_Settings, "Geometry", "mod_list_columns", json);
+}
+
 bool GeometrySettings::centerDialogs() const
 {
   return get<bool>(m_Settings, "Settings", "center_dialogs", false);

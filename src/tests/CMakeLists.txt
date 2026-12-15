@@ -1415,6 +1415,14 @@ add_test(NAME test_resizableheaderview COMMAND test_resizableheaderview)
 set_tests_properties(test_resizableheaderview PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_dependencies(fluorine-tests test_resizableheaderview)
 
+add_executable(test_modlistcolumnlayout EXCLUDE_FROM_ALL
+    test_modlistcolumnlayout.cpp ${CMAKE_SOURCE_DIR}/src/src/modlistcolumnlayout.cpp)
+set_target_properties(test_modlistcolumnlayout PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
+target_include_directories(test_modlistcolumnlayout PRIVATE ${CMAKE_SOURCE_DIR}/src/src)
+target_link_libraries(test_modlistcolumnlayout PRIVATE Qt6::Core GTest::gtest_main)
+add_test(NAME test_modlistcolumnlayout COMMAND test_modlistcolumnlayout)
+add_dependencies(fluorine-tests test_modlistcolumnlayout)
+
 # Explicit opt-in visual/integration probe for a temporary packaged setup. No
 # install rule: this helper is not part of the application distribution.
 add_library(workspace_smoke_probe SHARED EXCLUDE_FROM_ALL workspace_smoke_probe.cpp)

@@ -95,6 +95,7 @@ list(APPEND ORGANIZER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/workspacelayout.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/fluorinetheme.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/resizableheaderview.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/modlistcolumnlayout.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mainwindowworkspace.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/downloadmetadatapolicy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/gameartwork.cpp
@@ -143,6 +144,7 @@ list(APPEND ORGANIZER_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/workspacelayout.h
     ${CMAKE_CURRENT_SOURCE_DIR}/fluorinetheme.h
     ${CMAKE_CURRENT_SOURCE_DIR}/resizableheaderview.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/modlistcolumnlayout.h
     ${CMAKE_CURRENT_SOURCE_DIR}/downloadmetadatapolicy.h
     ${CMAKE_CURRENT_SOURCE_DIR}/downloadresponse.h
     ${CMAKE_CURRENT_SOURCE_DIR}/gameartwork.h
