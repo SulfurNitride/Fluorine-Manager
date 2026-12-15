@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libtinyxml2-dev \
     libfontconfig1-dev \
     libspdlog-dev \
-    libfuse3-dev fuse3 libcap-dev libnuma-dev \
+    libfuse3-dev fuse3 libcap-dev libnuma-dev liburing-dev \
     liblz4-dev zlib1g-dev libzstd-dev libbz2-dev liblzma-dev \
     libssl-dev libcurl4-openssl-dev \
     libtomlplusplus-dev \
@@ -46,7 +46,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Build a pinned upstream libfuse so Fluorine compiles and bundles matching
-# headers/runtime across supported build images.
+# headers/runtime across supported build images. libfuse only builds its
+# fuse-over-io-uring transport when liburing and libnuma are present, and
+# otherwise drops it silently; the readelf check fails the image instead.
 ARG LIBFUSE_VERSION=3.18.2
 RUN curl -L --fail \
       "https://github.com/libfuse/libfuse/releases/download/fuse-${LIBFUSE_VERSION}/fuse-${LIBFUSE_VERSION}.tar.gz" \
@@ -63,6 +65,7 @@ RUN curl -L --fail \
     meson install -C /tmp/libfuse-build && \
     ldconfig && \
     test "$(pkg-config --modversion fuse3)" = "${LIBFUSE_VERSION}" && \
+    readelf -d /usr/lib/x86_64-linux-gnu/libfuse3.so | grep -q 'liburing\.so' && \
     rm -rf /tmp/libfuse.tar.gz "/tmp/fuse-${LIBFUSE_VERSION}" /tmp/libfuse-build
 
 # ── uv (Astral) ──
