@@ -82,9 +82,36 @@ void saveManualColumns(QMainWindow* window)
   for (auto it = manualHeaders.cbegin(); it != manualHeaders.cend(); ++it) {
     auto* tree = window->findChild<QTreeView*>(it.key());
     auto* header = tree->header();
-    check(header->restoreState(it.value()), "Restore tested manual widths for " + it.key());
+    if (it.key() == "modList") {
+      // ModListView keeps its own layout and only learns about widths the user
+      // sets, so set one the way a user does: drag the divider before Priority.
+      int priority = -1;
+      for (int i = 0; i < header->count(); ++i)
+        if (tree->model()->headerData(i, Qt::Horizontal).toString() == "Priority") priority = i;
+      const int before = priority >= 0 ? header->sectionSize(priority) : 0;
+      if (priority >= 0 && !header->isSectionHidden(priority)) {
+        const QPoint from(header->sectionViewportPosition(priority) - 1, header->height() / 2);
+        QTest::mouseMove(header->viewport(), from);
+        QTest::mousePress(header->viewport(), Qt::LeftButton, Qt::NoModifier, from);
+        QTest::mouseMove(header->viewport(), from - QPoint(40, 0));
+        QTest::mouseRelease(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                            from - QPoint(40, 0));
+        QApplication::processEvents();
+      }
+      check(priority >= 0 && header->sectionSize(priority) == before + 40,
+            QString("modList: dragging the divider before Priority widens it (%1 → %2 px)")
+                .arg(before).arg(priority >= 0 ? header->sectionSize(priority) : 0));
+      check(header->sectionResizeMode(0) == QHeaderView::Stretch,
+            "modList: Mod Name still fills the remaining width");
+    } else {
+      check(header->restoreState(it.value()), "Restore tested manual widths for " + it.key());
+    }
     QJsonArray widths;
-    for (int i = 0; i < header->count(); ++i) widths.append(header->sectionSize(i));
+    for (int i = 0; i < header->count(); ++i) {
+      // Mod Name stretches with the window, so its width is not a saved value.
+      const bool stretched = header->sectionResizeMode(i) == QHeaderView::Stretch;
+      widths.append(stretched ? -1 : header->sectionSize(i));
+    }
     expected.insert(it.key(), widths);
   }
   QFile file(output + "/manual-columns.json");
@@ -105,7 +132,7 @@ void checkRestoredColumns(QMainWindow* window)
     const auto widths = it.value().toArray();
     bool equal = widths.size() == header->count();
     for (int i = 0; i < header->count() && i < widths.size(); ++i)
-      equal &= header->sectionSize(i) == widths[i].toInt();
+      equal &= widths[i].toInt() < 0 || header->sectionSize(i) == widths[i].toInt();
     check(equal, it.key() + " retains every manual column width after reopening");
     check(!header->stretchLastSection(), it.key() + " keeps final-column stretch disabled after reopening");
   }
