@@ -386,6 +386,78 @@ std::string normalizeForLookup(const std::string& path)
   return result;
 }
 
+namespace
+{
+// Returns the directory child for `key`, replacing a file of that name, and
+// records `part` as the visible spelling if this is the first one seen.
+// Replacing an existing entry through a differently-cased path does not rename
+// that entry on a case-insensitive Windows filesystem, so the spelling
+// established by the first provider is kept.
+VfsNode* descendInto(VfsNode* current, std::string_view part, std::string key)
+{
+  if (!current->is_directory) {
+    current->is_directory = true;
+    current->dir_info     = VfsDirInfo{};
+  }
+  auto& info = current->dir_info;
+  if (!info.display_names.contains(key)) {
+    info.display_names.emplace(key, std::string(part));
+  }
+  auto it = info.children.find(key);
+  if (it == info.children.end()) {
+    auto newDir          = std::make_unique<VfsNode>();
+    newDir->is_directory = true;
+    it = info.children.emplace(std::move(key), std::move(newDir)).first;
+  } else if (!it->second->is_directory) {
+    auto newDir          = std::make_unique<VfsNode>();
+    newDir->is_directory = true;
+    it->second           = std::move(newDir);
+  }
+  return it->second.get();
+}
+
+void placeFile(VfsNode* current, std::string_view part, std::string key,
+               VfsFileInfo info)
+{
+  if (!current->is_directory) {
+    current->is_directory = true;
+    current->dir_info     = VfsDirInfo{};
+  }
+  if (!current->dir_info.display_names.contains(key)) {
+    current->dir_info.display_names.emplace(key, std::string(part));
+  }
+  auto fileNode          = std::make_unique<VfsNode>();
+  fileNode->is_directory = false;
+  fileNode->file_info    = std::move(info);
+  current->dir_info.children.insert_or_assign(std::move(key),
+                                              std::move(fileNode));
+}
+
+// Splits on '/' and '\\', skipping empty components, like splitPath().
+template <typename Visit>
+void forEachComponent(std::string_view path, Visit visit)
+{
+  std::size_t start = 0;
+  while (start < path.size()) {
+    while (start < path.size() && (path[start] == '/' || path[start] == '\\')) {
+      ++start;
+    }
+    if (start >= path.size()) return;
+    std::size_t end = start;
+    while (end < path.size() && path[end] != '/' && path[end] != '\\') ++end;
+    visit(path.substr(start, end - start));
+    start = end;
+  }
+}
+
+std::vector<std::string_view> componentViews(std::string_view path)
+{
+  std::vector<std::string_view> parts;
+  forEachComponent(path, [&](std::string_view part) { parts.push_back(part); });
+  return parts;
+}
+}  // namespace
+
 void VfsNode::insertFile(const std::vector<std::string>& components,
                          const std::string& real_path, uint64_t size,
                          std::chrono::system_clock::time_point mtime,
@@ -403,72 +475,68 @@ void VfsNode::insertFile(const std::vector<std::string>& components,
     if (part.empty()) {
       continue;
     }
-
-    if (!current->is_directory) {
-      current->is_directory = true;
-      current->dir_info     = VfsDirInfo{};
-    }
-
-    const std::string key = normalizeForLookup(part);
-    // Replacing an existing entry through a differently-cased path does not
-    // rename that entry on a case-insensitive Windows filesystem. Preserve the
-    // spelling established by the first provider while still replacing the
-    // node below with the higher-priority provider's content.
-    current->dir_info.display_names.try_emplace(key, part);
-
     if (i + 1 == components.size()) {
-      auto fileNode              = std::make_unique<VfsNode>();
-      fileNode->is_directory     = false;
-      fileNode->file_info        = {.real_path=real_path, .size=size, .mtime=mtime,
-                                    .origin=origin, .is_backing=is_backing,
-                                    .cached_mode=cached_mode,
-                                    .cached_blake3=std::move(cached_blake3)};
-      current->dir_info.children[key] = std::move(fileNode);
+      placeFile(current, part, normalizeForLookup(part),
+                {.real_path=real_path, .size=size, .mtime=mtime,
+                 .origin=origin, .is_backing=is_backing,
+                 .cached_mode=cached_mode,
+                 .cached_blake3=std::move(cached_blake3)});
       return;
     }
-
-    auto it = current->dir_info.children.find(key);
-    if (it == current->dir_info.children.end() || !it->second->is_directory) {
-      auto newDir          = std::make_unique<VfsNode>();
-      newDir->is_directory = true;
-      current->dir_info.children[key] = std::move(newDir);
-    }
-
-    current = current->dir_info.children[key].get();
+    current = descendInto(current, part, normalizeForLookup(part));
   }
 }
 
 void VfsNode::insertDirectory(const std::vector<std::string>& components)
 {
-  if (components.empty()) {
-    return;
-  }
-
+  // Merged directories follow the same case-preserving rule as files: a
+  // later provider may add/replace children, but merely using another case
+  // does not rename the already-visible directory entry.
   VfsNode* current = this;
   for (const auto& part : components) {
-    if (part.empty()) {
-      continue;
+    if (!part.empty()) {
+      current = descendInto(current, part, normalizeForLookup(part));
     }
+  }
+}
 
-    if (!current->is_directory) {
-      current->is_directory = true;
-      current->dir_info     = VfsDirInfo{};
-    }
+void VfsNode::insertNormalizedFile(std::string_view relative,
+                                   std::string_view normalized,
+                                   const std::string& real_path, uint64_t size,
+                                   std::chrono::system_clock::time_point mtime,
+                                   const std::string& origin, bool is_backing,
+                                   mode_t cached_mode,
+                                   std::optional<VfsDigest> cached_blake3)
+{
+  const auto parts = componentViews(relative);
+  const auto keys  = componentViews(normalized);
+  if (parts.empty()) return;
+  const bool aligned = parts.size() == keys.size();
+  VfsNode* current = this;
+  for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
+    current = descendInto(current, parts[i],
+                          aligned ? std::string(keys[i])
+                                  : normalizeForLookup(std::string(parts[i])));
+  }
+  placeFile(current, parts.back(),
+            aligned ? std::string(keys.back())
+                    : normalizeForLookup(std::string(parts.back())),
+            {.real_path=real_path, .size=size, .mtime=mtime, .origin=origin,
+             .is_backing=is_backing, .cached_mode=cached_mode,
+             .cached_blake3=std::move(cached_blake3)});
+}
 
-    const std::string key = normalizeForLookup(part);
-    // Merged directories follow the same case-preserving rule as files: a
-    // later provider may add/replace children, but merely using another case
-    // does not rename the already-visible directory entry.
-    current->dir_info.display_names.try_emplace(key, part);
-
-    auto it = current->dir_info.children.find(key);
-    if (it == current->dir_info.children.end() || !it->second->is_directory) {
-      auto newDir          = std::make_unique<VfsNode>();
-      newDir->is_directory = true;
-      current->dir_info.children[key] = std::move(newDir);
-    }
-
-    current = current->dir_info.children[key].get();
+void VfsNode::insertNormalizedDirectory(std::string_view relative,
+                                        std::string_view normalized)
+{
+  const auto parts = componentViews(relative);
+  const auto keys  = componentViews(normalized);
+  const bool aligned = parts.size() == keys.size();
+  VfsNode* current = this;
+  for (std::size_t i = 0; i < parts.size(); ++i) {
+    current = descendInto(current, parts[i],
+                          aligned ? std::string(keys[i])
+                                  : normalizeForLookup(std::string(parts[i])));
   }
 }
 

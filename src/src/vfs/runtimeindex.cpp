@@ -154,6 +154,16 @@ std::optional<VfsIndexedNode> VfsRuntimeIndex::node(uint64_t ino) const
   return ino < m_baseNodes.size() ? m_baseNodes[ino] : std::nullopt;
 }
 
+bool VfsRuntimeIndex::isDirectory(uint64_t ino) const
+{
+  std::shared_lock lock(m_overlayMutex);
+  if (m_hiddenInodes.contains(ino)) return false;
+  auto overlay = m_overlayNodes.find(ino);
+  if (overlay != m_overlayNodes.end()) return overlay->second.is_directory;
+  return ino < m_baseNodes.size() && m_baseNodes[ino].has_value() &&
+         m_baseNodes[ino]->is_directory;
+}
+
 void VfsRuntimeIndex::publish(uint64_t parent, const std::string& name,
                               const VfsIndexedNode& node)
 {

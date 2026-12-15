@@ -4435,8 +4435,7 @@ void mo2_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd, void* /*arg*/,
         if (ino == FUSE_ROOT_ID) {
           isDirectory = true;
         } else if (auto index = runtimeIndex(ctx); index != nullptr) {
-          const auto node = index->node(ino);
-          isDirectory = node.has_value() && node->is_directory;
+          isDirectory = index->isDirectory(ino);
         }
       }
       // Wine asks this after an exact-case lookup fails. Calling a directory

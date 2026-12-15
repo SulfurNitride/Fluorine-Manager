@@ -3,6 +3,9 @@
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#ifdef FLUORINE_HAS_BSA_FFI
+#include <bsa_ffi.h>
+#endif
 
 #include <chrono>
 #include <algorithm>
@@ -778,6 +781,111 @@ TEST(VfsCatalog, MetadataDriftRehashesOnlyChangedFile)
   EXPECT_EQ(progress.fingerprint_ctime_mismatches, 1u);
 }
 
+TEST(VfsCatalog, DeviceNumberChangeKeepsRowsAndRoots)
+{
+  // btrfs assigns subvolume device numbers at mount time, so st_dev differs
+  // between boots. That alone must not rewrite the catalog.
+  TempRoot temp;
+  const fs::path data = temp.path() / "Data";
+  const fs::path mod = temp.path() / "Mod";
+  const fs::path overwrite = temp.path() / "overwrite";
+  const fs::path database = temp.path() / "catalog.sqlite";
+  writeFile(data / "base.txt", "base");
+  writeFile(mod / "textures" / "a.dds", "mod");
+  fs::create_directories(overwrite);
+  const std::vector<std::pair<std::string, std::string>> mods = {
+      {"Mod", mod.string()}};
+
+  VfsCatalog catalog(database);
+  const auto first =
+      catalog.reconcileAndBuild(data.string(), mods, overwrite.string(), true);
+
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "UPDATE catalog_files SET device=device+1000;",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  sqlite3_close(db);
+
+  VfsCatalogProgress progress;
+  const auto second = catalog.reconcileAndBuild(
+      data.string(), mods, overwrite.string(), true,
+      [&](const VfsCatalogProgress& value) { progress = value; });
+  EXPECT_EQ(progress.files_scanned, 2u);
+  EXPECT_EQ(progress.fingerprint_misses, 0u);
+  EXPECT_EQ(progress.catalog_rows_written, 0u);
+  EXPECT_EQ(progress.provider_roots_changed, 0u);
+  EXPECT_EQ(second.profile_root, first.profile_root);
+}
+
+TEST(VfsCatalog, ParallelScanKeepsPriorityAndFirstSpelling)
+{
+  TempRoot temp;
+  const fs::path data = temp.path() / "Data";
+  const fs::path overwrite = temp.path() / "overwrite";
+  writeFile(data / "Meshes" / "shared.nif", "base");
+  std::vector<std::pair<std::string, std::string>> mods;
+  // Enough providers to keep several scan workers busy at once.
+  for (int index = 0; index < 40; ++index) {
+    const fs::path mod = temp.path() / ("Mod" + std::to_string(index));
+    writeFile(mod / "MESHES" / "Shared.NIF", "mod " + std::to_string(index));
+    writeFile(mod / "meta.ini", "[General]");
+    writeFile(mod / "sub" / "meta.ini", "nested");
+    writeFile(mod / ("only" + std::to_string(index) + ".txt"), "x");
+    mods.emplace_back("Mod" + std::to_string(index), mod.string());
+  }
+  fs::create_directories(overwrite);
+
+  VfsCatalog catalog(temp.path() / "catalog.sqlite");
+  const auto result =
+      catalog.reconcileAndBuild(data.string(), mods, overwrite.string(), true);
+  const VfsNode* shared = result.tree.root.resolve({"meshes", "shared.nif"});
+  ASSERT_NE(shared, nullptr);
+  EXPECT_EQ(shared->file_info.origin, "Mod39");
+  // The base game's spelling stays visible; later providers only replace it.
+  bool sawMeshes = false;
+  for (const auto& [name, node] : result.tree.root.listChildren()) {
+    if (name == "Meshes") sawMeshes = node->is_directory;
+    EXPECT_NE(name, "MESHES");
+    EXPECT_NE(name, "meta.ini");
+  }
+  EXPECT_TRUE(sawMeshes);
+  EXPECT_NE(result.tree.root.resolve({"sub", "meta.ini"}), nullptr);
+  for (int index = 0; index < 40; ++index) {
+    EXPECT_NE(result.tree.root.resolve(
+                  {"only" + std::to_string(index) + ".txt"}),
+              nullptr);
+  }
+}
+
+#ifdef FLUORINE_HAS_BSA_FFI
+TEST(BsaFfi, HeaderListingMatchesFullArchiveReader)
+{
+  const fs::path fixture = fs::path(FLUORINE_TEST_SOURCE_DIR) /
+                           "libs/libbsarch/examples/test_read.bsa";
+  const auto list = [&](bool full) {
+    if (full) {
+      ::setenv("FLUORINE_BSA_FULL_LIST", "1", 1);
+    } else {
+      ::unsetenv("FLUORINE_BSA_FULL_LIST");
+    }
+    BsaFfiStringList names = bsa_ffi_list_files(fixture.c_str());
+    ::unsetenv("FLUORINE_BSA_FULL_LIST");
+    std::vector<std::string> out;
+    EXPECT_EQ(names.error, nullptr);
+    for (size_t index = 0; index < names.count; ++index) {
+      out.emplace_back(names.items[index]);
+    }
+    bsa_ffi_string_list_free(names);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  const auto header = list(false);
+  ASSERT_FALSE(header.empty());
+  EXPECT_EQ(header, list(true));
+}
+#endif
+
 TEST(VfsCatalog, CanonicalPathAliasesShareDatabaseAndCachedHashes)
 {
   TempRoot temp;
@@ -1015,7 +1123,7 @@ TEST(VfsCatalog, UpgradesVersionOneCatalogWithoutRehashing)
                 -1, &stmt, nullptr),
             SQLITE_OK);
   ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
-  EXPECT_EQ(sqlite3_column_int(stmt, 0), 6);
+  EXPECT_EQ(sqlite3_column_int(stmt, 0), 7);
   sqlite3_finalize(stmt);
   sqlite3_close(db);
 }

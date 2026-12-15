@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,6 +62,19 @@ struct VfsNode
                   std::optional<VfsDigest> cached_blake3 = std::nullopt);
 
   void insertDirectory(const std::vector<std::string>& components);
+
+  // Same as insertFile/insertDirectory for callers that already hold
+  // normalizeForLookup(relative). Components are split on '/' and '\\', which
+  // normalization turns into '/', so both strings split the same way.
+  void insertNormalizedFile(std::string_view relative,
+                            std::string_view normalized,
+                            const std::string& real_path, uint64_t size,
+                            std::chrono::system_clock::time_point mtime,
+                            const std::string& origin, bool is_backing = false,
+                            mode_t cached_mode = 0,
+                            std::optional<VfsDigest> cached_blake3 = std::nullopt);
+  void insertNormalizedDirectory(std::string_view relative,
+                                 std::string_view normalized);
 
   const VfsNode* resolve(const std::vector<std::string>& components) const;
 

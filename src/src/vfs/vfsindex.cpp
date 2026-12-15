@@ -182,6 +182,28 @@ bool validGeneration(const std::string& generation)
   return true;
 }
 
+// True when `path` has no empty, "." or ".." components after its root, so
+// lexically_normal() would return it unchanged.
+bool isLexicallyNormal(std::string_view path)
+{
+  if (path.empty()) return false;
+  std::size_t start = path.front() == '/' ? 1 : 0;
+  while (start <= path.size()) {
+    const std::size_t end = std::min(path.find('/', start), path.size());
+    const std::string_view part = path.substr(start, end - start);
+    if (part == "." || part == "..") return false;
+    if (part.empty() && end != path.size()) return false;
+    start = end + 1;
+  }
+  return true;
+}
+
+std::string lexicallyNormalString(const fs::path& path)
+{
+  const std::string& native = path.native();
+  return isLexicallyNormal(native) ? native : path.lexically_normal().string();
+}
+
 std::string normalizeIndexPath(const std::string& path)
 {
   std::string separators = path;
@@ -200,6 +222,17 @@ std::string normalizeIndexPath(const std::string& path)
       previousSlash = false;
     }
     collapsed.push_back(value);
+  }
+
+  // NFC composition and case folding leave ASCII unchanged apart from
+  // lowercasing A-Z, and most mod paths are ASCII, so skip utf8proc for them.
+  if (std::all_of(collapsed.begin(), collapsed.end(), [](char value) {
+        return static_cast<unsigned char>(value) < 0x80;
+      })) {
+    for (char& value : collapsed) {
+      if (value >= 'A' && value <= 'Z') value = static_cast<char>(value + 32);
+    }
+    return collapsed;
   }
 
   utf8proc_uint8_t* mapped = nullptr;
@@ -234,8 +267,9 @@ int64_t timeNs(std::chrono::system_clock::time_point value)
 
 bool isReservedVirtualPath(const std::string& normalized)
 {
-  const std::string locator = normalizeIndexPath(kVfsIndexVirtualLocator);
-  const std::string legacy =
+  static const std::string locator =
+      normalizeIndexPath(kVfsIndexVirtualLocator);
+  static const std::string legacy =
       normalizeIndexPath(kLegacyVfsIndexVirtualLocator);
   return normalized == locator || normalized == legacy ||
          normalized == kVfsIndexLocatorName ||
@@ -252,6 +286,7 @@ std::vector<VfsIndexResolvedFile> flattenTree(
 {
   std::vector<VfsIndexResolvedFile> files;
   files.reserve(tree.file_count);
+  const std::string dataDirectoryString = dataDirectory.string();
   const auto visit = [&](const auto& self, const VfsNode& directory,
                          const std::string& parentPath) -> void {
     for (const auto& [key, childPointer] : directory.dir_info.children) {
@@ -270,22 +305,44 @@ std::vector<VfsIndexResolvedFile> flattenTree(
       const std::string normalized = normalizeIndexPath(virtualPath);
       if (normalized.empty() || isReservedVirtualPath(normalized)) continue;
 
-      fs::path hostPath = childPointer->file_info.is_backing
-                              ? dataDirectory /
-                                    fs::path(childPointer->file_info.real_path)
-                              : fs::path(childPointer->file_info.real_path);
-      if (!hostPath.is_absolute()) {
+      // Plain string joins: building fs::path objects for every resolved
+      // file dominated publication time on large profiles.
+      const std::string& realPath = childPointer->file_info.real_path;
+      std::string hostPath;
+      if (!childPointer->file_info.is_backing) {
+        hostPath = realPath;
+      } else if (!realPath.empty() && realPath.front() != '/') {
+        hostPath.reserve(dataDirectoryString.size() + 1 + realPath.size());
+        hostPath = dataDirectoryString;
+        if (hostPath.empty() || hostPath.back() != '/') hostPath += '/';
+        hostPath += realPath;
+      } else {
+        hostPath = (dataDirectory / fs::path(realPath)).string();
+      }
+      if (hostPath.empty() || hostPath.front() != '/') {
         throw std::runtime_error(
             "Resolved VFS file has a non-absolute real path: " + virtualPath);
       }
-      hostPath = hostPath.lexically_normal();
+      if (!isLexicallyNormal(hostPath)) {
+        hostPath = fs::path(hostPath).lexically_normal().string();
+      }
 
       VfsIndexResolvedFile exported;
       exported.normalized_path = normalized;
       exported.display_path = virtualPath;
-      exported.host_path = hostPath.string();
-      exported.consumer_path =
-          VfsIndexPublisher::toConsumerPath(hostPath, pathStyle);
+      if (pathStyle == VfsIndexConsumerPathStyle::Wine &&
+          !VfsIndexValidator::isAbsoluteConsumerPath(hostPath)) {
+        // What toConsumerPath() returns for an absolute, normal host path.
+        exported.consumer_path.reserve(hostPath.size() + 2);
+        exported.consumer_path = "Z:";
+        exported.consumer_path += hostPath;
+        std::replace(exported.consumer_path.begin() + 2,
+                     exported.consumer_path.end(), '/', '\\');
+      } else {
+        exported.consumer_path =
+            VfsIndexPublisher::toConsumerPath(fs::path(hostPath), pathStyle);
+      }
+      exported.host_path = std::move(hostPath);
       exported.origin = childPointer->file_info.origin;
       exported.size = childPointer->file_info.size;
       exported.mode =
@@ -337,25 +394,58 @@ void hashString(blake3_hasher& hasher, const std::string& value)
   hashBytes(hasher, value.data(), value.size());
 }
 
-void hashResolvedFile(blake3_hasher& hasher,
-                      const VfsIndexResolvedFile& file)
+// Feeds the hasher in large blocks. BLAKE3 output does not depend on how the
+// input is split, but each update call has fixed overhead and only large
+// updates use the multi-chunk SIMD path, so the many small fields of each
+// resolved row are gathered first.
+class BufferedHasher
 {
-  hashString(hasher, file.normalized_path);
-  hashString(hasher, file.display_path);
-  hashString(hasher, file.host_path);
-  hashString(hasher, file.consumer_path);
-  hashString(hasher, file.origin);
-  hashUint64(hasher, file.size);
-  hashUint64(hasher, file.mode);
-  hashUint64(hasher, static_cast<uint64_t>(file.mtime_ns));
-  const unsigned char backing = file.is_backing ? 1 : 0;
-  const unsigned char hasDigest = file.blake3.has_value() ? 1 : 0;
-  hashBytes(hasher, &backing, 1);
-  hashBytes(hasher, &hasDigest, 1);
-  if (file.blake3) {
-    hashBytes(hasher, file.blake3->data(), file.blake3->size());
+public:
+  explicit BufferedHasher(blake3_hasher& hasher) : m_hasher(hasher)
+  {
+    m_buffer.reserve(kCapacity);
   }
-}
+  ~BufferedHasher() { flush(); }
+
+  void bytes(const void* data, std::size_t size)
+  {
+    if (m_buffer.size() + size > kCapacity) flush();
+    if (size >= kCapacity) {
+      blake3_hasher_update(&m_hasher, data, size);
+      return;
+    }
+    const auto* begin = static_cast<const unsigned char*>(data);
+    m_buffer.insert(m_buffer.end(), begin, begin + size);
+  }
+
+  void u64(uint64_t value)
+  {
+    unsigned char encoded[8];
+    for (auto& byte : encoded) {
+      byte = static_cast<unsigned char>(value & 0xff);
+      value >>= 8;
+    }
+    bytes(encoded, sizeof(encoded));
+  }
+
+  void string(const std::string& value)
+  {
+    u64(value.size());
+    bytes(value.data(), value.size());
+  }
+
+  void flush()
+  {
+    if (m_buffer.empty()) return;
+    blake3_hasher_update(&m_hasher, m_buffer.data(), m_buffer.size());
+    m_buffer.clear();
+  }
+
+private:
+  static constexpr std::size_t kCapacity = 256 * 1024;
+  blake3_hasher& m_hasher;
+  std::vector<unsigned char> m_buffer;
+};
 
 VfsDigest resolvedDigest(const std::vector<VfsIndexResolvedFile>& files)
 {
@@ -363,8 +453,25 @@ VfsDigest resolvedDigest(const std::vector<VfsIndexResolvedFile>& files)
   blake3_hasher_init(&hasher);
   constexpr char kDomain[] = "vfs-index.resolved-snapshot.v1";
   hashBytes(hasher, kDomain, sizeof(kDomain) - 1);
-  for (const auto& file : files) {
-    hashResolvedFile(hasher, file);
+  {
+    // Length-prefixed strings, little-endian integers, then the flags and
+    // optional digest of every row, as in earlier versions.
+    BufferedHasher buffered(hasher);
+    for (const auto& file : files) {
+      buffered.string(file.normalized_path);
+      buffered.string(file.display_path);
+      buffered.string(file.host_path);
+      buffered.string(file.consumer_path);
+      buffered.string(file.origin);
+      buffered.u64(file.size);
+      buffered.u64(file.mode);
+      buffered.u64(static_cast<uint64_t>(file.mtime_ns));
+      const unsigned char backing = file.is_backing ? 1 : 0;
+      const unsigned char hasDigest = file.blake3.has_value() ? 1 : 0;
+      buffered.bytes(&backing, 1);
+      buffered.bytes(&hasDigest, 1);
+      if (file.blake3) buffered.bytes(file.blake3->data(), file.blake3->size());
+    }
   }
   VfsDigest digest{};
   blake3_hasher_finalize(&hasher, digest.data(), digest.size());
@@ -1178,7 +1285,7 @@ VfsIndexValidationResult VfsIndexValidator::validateDatabase(
 std::string VfsIndexPublisher::toConsumerPath(
     const fs::path& input, VfsIndexConsumerPathStyle style)
 {
-  std::string path = input.lexically_normal().string();
+  std::string path = lexicallyNormalString(input);
   if (VfsIndexValidator::isAbsoluteConsumerPath(path)) {
     std::replace(path.begin(), path.end(), '/', '\\');
     return path;

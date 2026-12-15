@@ -1485,6 +1485,28 @@ if(TARGET mo2::bsa_ffi)
 endif()
 add_dependencies(fluorine-tests benchmark_vfs_cache_reuse)
 
+add_executable(benchmark_vfs_mount_pipeline EXCLUDE_FROM_ALL
+    benchmark_vfs_mount_pipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/fluorinepaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/fluorineconfig.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfscatalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfstree.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/runtimeindex.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/inodetable.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfsindex.cpp)
+set_target_properties(benchmark_vfs_mount_pipeline PROPERTIES
+    AUTOMOC OFF CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_include_directories(benchmark_vfs_mount_pipeline PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+    ${CMAKE_SOURCE_DIR}/libs/uibase/include)
+target_link_libraries(benchmark_vfs_mount_pipeline PRIVATE
+    Qt6::Core SQLite::SQLite3 BLAKE3::blake3 utf8proc mo2::uibase)
+if(TARGET mo2::bsa_ffi)
+    target_link_libraries(benchmark_vfs_mount_pipeline PRIVATE mo2::bsa_ffi)
+    target_compile_definitions(benchmark_vfs_mount_pipeline PRIVATE FLUORINE_HAS_BSA_FFI=1)
+endif()
+add_dependencies(fluorine-tests benchmark_vfs_mount_pipeline)
+
 foreach(regression IN ITEMS moddirectorydiscovery)
     add_executable(test_${regression} EXCLUDE_FROM_ALL test_${regression}.cpp)
     set_target_properties(test_${regression} PROPERTIES AUTOMOC OFF CXX_STANDARD 23)

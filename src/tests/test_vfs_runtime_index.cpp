@@ -164,3 +164,28 @@ TEST(VfsRuntimeIndex, CaseOnlyProviderOverridePreservesListedSpelling)
   EXPECT_EQ(compass.node->virtual_path, "Interface/Compass.swf");
   EXPECT_EQ(compass.node->real_path, "/mods/UI/interface/compass.swf");
 }
+
+TEST(VfsRuntimeIndex, IsDirectoryMatchesNodeAcrossOverlayAndTombstone)
+{
+  InodeTable inodes;
+  const auto index = VfsRuntimeIndex::build(sampleTree(), inodes);
+  const uint64_t data = inodes.get("Data");
+  const uint64_t textures = inodes.get("Data/Textures");
+  const uint64_t stone = inodes.get("Data/Textures/Stone.dds");
+  const uint64_t root = inodes.get("Root.esm");
+  EXPECT_TRUE(index->isDirectory(data));
+  EXPECT_TRUE(index->isDirectory(textures));
+  EXPECT_FALSE(index->isDirectory(stone));
+  EXPECT_FALSE(index->isDirectory(root));
+  EXPECT_FALSE(index->isDirectory(999999));
+
+  // A runtime-created directory lives only in the overlay.
+  const uint64_t created = inodes.getOrCreate("Data/NewDir");
+  index->publish(data, "NewDir",
+                 VfsRuntimeIndex::makeDirectoryNode(created, "Data/NewDir"));
+  EXPECT_TRUE(index->isDirectory(created));
+
+  index->tombstone(1, "Data", data);
+  EXPECT_FALSE(index->isDirectory(data));
+  EXPECT_EQ(index->isDirectory(data), index->node(data).has_value());
+}

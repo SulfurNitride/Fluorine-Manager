@@ -17,6 +17,133 @@ pub struct BsaFileEntry {
 
 /// List all files in a BSA archive
 pub fn list_files(bsa_path: &Path) -> Result<Vec<BsaFileEntry>> {
+    if std::env::var_os("FLUORINE_BSA_FULL_LIST").is_none() {
+        match list_files_from_header(bsa_path) {
+            Ok(Some(files)) => return Ok(files),
+            Ok(None) => {}
+            Err(error) => debug!(
+                "Header-only BSA listing failed for {}: {error:#}; using the full reader",
+                bsa_path.display()
+            ),
+        }
+    }
+    list_files_full(bsa_path)
+}
+
+/// Lists a TES4-family BSA (versions 103-105) from its directory records and
+/// name blocks alone, which sit together at the start of the archive.
+///
+/// `Archive::read` also visits every file's data to read embedded names, which
+/// pages in a large share of the archive: listing a 65 GB Skyrim modlist read
+/// 31 GB from disk that way. This reads a few hundred kilobytes per archive.
+///
+/// Returns `Ok(None)` for layouts it does not handle (no directory or file
+/// name strings, an unknown version), so the caller falls back to the full
+/// reader, which takes names from the embedded copies instead.
+pub fn list_files_from_header(bsa_path: &Path) -> Result<Option<Vec<BsaFileEntry>>> {
+    use std::io::Read;
+
+    const HEADER_SIZE: usize = 36;
+    const FILE_ENTRY_SIZE: usize = 16;
+    const DIRECTORY_STRINGS: u32 = 1 << 0;
+    const FILE_STRINGS: u32 = 1 << 1;
+
+    let mut file = std::fs::File::open(bsa_path)
+        .with_context(|| format!("Failed to open BSA: {}", bsa_path.display()))?;
+    let mut header = [0u8; HEADER_SIZE];
+    file.read_exact(&mut header)?;
+    let u32_at = |bytes: &[u8], at: usize| -> Result<u32> {
+        let slice = bytes
+            .get(at..at + 4)
+            .context("BSA directory block is truncated")?;
+        Ok(u32::from_le_bytes(slice.try_into()?))
+    };
+
+    if &header[0..4] != b"BSA\0" {
+        return Ok(None);
+    }
+    let version = u32_at(&header, 4)?;
+    let directory_entry_size = match version {
+        103 | 104 => 16usize,
+        105 => 24usize,
+        _ => return Ok(None),
+    };
+    if u32_at(&header, 8)? as usize != HEADER_SIZE {
+        return Ok(None);
+    }
+    let flags = u32_at(&header, 12)?;
+    if flags & DIRECTORY_STRINGS == 0 || flags & FILE_STRINGS == 0 {
+        return Ok(None);
+    }
+    let directory_count = u32_at(&header, 16)? as usize;
+    let file_count = u32_at(&header, 20)? as usize;
+    let directory_names_len = u32_at(&header, 24)? as usize;
+    let file_names_len = u32_at(&header, 28)? as usize;
+
+    // Same offsets as ba2's Header::compute_offsets().
+    let file_entries = HEADER_SIZE + directory_entry_size * directory_count;
+    let file_names =
+        file_entries + directory_names_len + directory_count + FILE_ENTRY_SIZE * file_count;
+    let file_data = file_names + file_names_len;
+    let archive_size = file.metadata()?.len() as usize;
+    if file_data > archive_size {
+        bail!("BSA name block extends past the end of the archive");
+    }
+
+    let mut block = vec![0u8; file_data - HEADER_SIZE];
+    file.read_exact(&mut block)?;
+    let at = |offset: usize| offset - HEADER_SIZE;
+
+    let mut counts = Vec::with_capacity(directory_count);
+    for index in 0..directory_count {
+        // hash (8 bytes), then the directory's file count.
+        let entry = at(HEADER_SIZE + index * directory_entry_size);
+        counts.push(u32_at(&block, entry + 8)? as usize);
+    }
+
+    let mut names = block
+        .get(at(file_names)..)
+        .context("BSA file name block is truncated")?
+        .split(|&byte| byte == 0);
+    let mut cursor = at(file_entries);
+    let mut files = Vec::with_capacity(file_count);
+    for count in counts {
+        // bzstring: length byte (including the terminator), then the bytes.
+        let length = *block.get(cursor).context("BSA directory name is truncated")? as usize;
+        if length == 0 {
+            bail!("BSA directory name has no terminator");
+        }
+        let raw = block
+            .get(cursor + 1..cursor + length)
+            .context("BSA directory name is truncated")?;
+        let directory = String::from_utf8_lossy(raw);
+        cursor += 1 + length + FILE_ENTRY_SIZE * count;
+
+        for _ in 0..count {
+            let name = names.next().context("BSA file name block is too short")?;
+            let file_name = String::from_utf8_lossy(name);
+            // Built exactly as list_files_full() builds it.
+            let full_path = if directory.is_empty() || directory == "." {
+                file_name.to_string()
+            } else {
+                format!("{}\\{}", directory, file_name)
+            };
+            files.push(BsaFileEntry { path: full_path });
+        }
+    }
+    if cursor != at(file_names) {
+        bail!("BSA directory records do not match the header's name lengths");
+    }
+
+    debug!(
+        "Listed {} files in BSA {} from its header",
+        files.len(),
+        bsa_path.display()
+    );
+    Ok(Some(files))
+}
+
+fn list_files_full(bsa_path: &Path) -> Result<Vec<BsaFileEntry>> {
     let (archive, _): (Archive, _) = Archive::read(bsa_path)
         .with_context(|| format!("Failed to open BSA: {}", bsa_path.display()))?;
 

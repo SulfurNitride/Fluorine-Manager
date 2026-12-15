@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <memory>
 #include <map>
@@ -39,7 +40,9 @@ namespace fs = std::filesystem;
 // identities for provider generations and archive manifest cache keys.
 // v6 folds non-ASCII letters in normalized paths (see normalizeForLookup), so
 // derived roots and archive manifests keyed by the old ASCII-only form rebuild.
-constexpr int kSchemaVersion = 6;
+// v7 drops st_dev from archive identities (see archiveIdentity), so manifests
+// keyed by the old identity are cleared instead of accumulating.
+constexpr int kSchemaVersion = 7;
 constexpr size_t kHashBufferSize = 1024 * 1024;
 constexpr size_t kMaximumArchiveMembershipCacheBytes = 256 * 1024 * 1024;
 
@@ -178,17 +181,6 @@ std::vector<std::string> splitPath(const std::string& path)
   return parts;
 }
 
-std::string fastRelative(const std::string& path, const std::string& root)
-{
-  if (path.size() <= root.size()) return {};
-  size_t start = root.size();
-  while (start < path.size() &&
-         (path[start] == '/' || static_cast<unsigned char>(path[start]) == 92)) {
-    ++start;
-  }
-  return start < path.size() ? path.substr(start) : std::string{};
-}
-
 int64_t timespecNs(const timespec& value)
 {
   return static_cast<int64_t>(value.tv_sec) * 1000000000LL + value.tv_nsec;
@@ -274,10 +266,14 @@ std::string catalogRootIdentity(const std::string& path)
   return identity.lexically_normal().string();
 }
 
+bool isNormalizedBethesdaArchive(std::string_view normalized)
+{
+  return normalized.ends_with(".bsa") || normalized.ends_with(".ba2");
+}
+
 bool isBethesdaArchive(const std::string& path)
 {
-  const std::string normalized = normalizeForLookup(path);
-  return normalized.ends_with(".bsa") || normalized.ends_with(".ba2");
+  return isNormalizedBethesdaArchive(normalizeForLookup(path));
 }
 
 struct ArchiveCandidate
@@ -288,7 +284,6 @@ struct ArchiveCandidate
 
 struct PendingCatalogFile
 {
-  fs::path path;
   std::string full;
   std::string relative;
   std::string normalized;
@@ -373,7 +368,7 @@ std::size_t hashChangedFiles(
             for (int attempt = 0; attempt < 3; ++attempt) {
               throwIfHashStopped(stop_token, &stop);
               const struct stat before = file.metadata;
-              file.digest = hashFile(file.path, stop_token, &stop);
+              file.digest = hashFile(file.full, stop_token, &stop);
               throwIfHashStopped(stop_token, &stop);
               struct stat after {};
               if (::lstat(file.full.c_str(), &after) != 0) {
@@ -460,6 +455,255 @@ struct Root
   bool missing_is_empty = false;
 };
 
+
+// One provider entry found by ProviderScanner, in the order the old
+// recursive_directory_iterator walk produced it (readdir order, pre-order).
+struct ScannedEntry
+{
+  std::string relative;
+  std::string normalized;
+  struct stat metadata {};
+  bool is_directory = false;
+};
+
+struct ScannedRoot
+{
+  std::vector<ScannedEntry> entries;
+  std::exception_ptr error;
+  bool done = false;
+};
+
+[[noreturn]] void throwScanIncomplete(const std::string& root, int error)
+{
+  throw std::runtime_error("Unable to complete scan of VFS provider " + root +
+                           ": " + std::strerror(error));
+}
+
+// Walks one directory by descriptor. Names are resolved against the parent
+// descriptor (getdents + fstatat), so no syscall re-walks the full path, and
+// d_type spares a stat for every subdirectory.
+void scanProviderDirectory(int descriptor, const std::string& rootPath,
+                           const std::string& base, std::string& relative,
+                           std::vector<ScannedEntry>& out,
+                           std::stop_token stop_token,
+                           const std::atomic<bool>& stop)
+{
+  DIR* directory = ::fdopendir(descriptor);
+  if (directory == nullptr) {
+    const int saved = errno;
+    ::close(descriptor);
+    throwScanIncomplete(rootPath, saved);
+  }
+  struct DirCloser
+  {
+    DIR* directory;
+    ~DirCloser() { ::closedir(directory); }
+  } closer{directory};
+  const int parent = ::dirfd(directory);
+
+  for (;;) {
+    if (stop.load(std::memory_order_relaxed) || stop_token.stop_requested()) {
+      throw VfsCatalogCancelled();
+    }
+    errno = 0;
+    const dirent* entry = ::readdir(directory);
+    if (entry == nullptr) {
+      if (errno != 0) throwScanIncomplete(rootPath, errno);
+      return;
+    }
+    const char* name = entry->d_name;
+    if (name[0] == '.' &&
+        (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+      continue;
+    }
+
+    const std::size_t mark = relative.size();
+    relative += name;
+    // The provider's own top-level meta.ini is MO2 metadata. Like the old
+    // iterator walk, a directory of that name is still descended into.
+    const bool hidden = relative == "meta.ini";
+
+    ScannedEntry scanned;
+    if (entry->d_type == DT_DIR) {
+      scanned.is_directory = true;
+    } else {
+      if (::fstatat(parent, name, &scanned.metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+        const int saved = errno;
+        throw std::runtime_error("Unable to inspect VFS provider entry " +
+                                 base + relative + ": " +
+                                 std::strerror(saved));
+      }
+      scanned.is_directory = S_ISDIR(scanned.metadata.st_mode);
+      if (!scanned.is_directory && !S_ISREG(scanned.metadata.st_mode)) {
+        relative.resize(mark);
+        continue;
+      }
+    }
+    const bool descend = scanned.is_directory;
+    if (!hidden) {
+      scanned.relative = relative;
+      scanned.normalized = normalizeForLookup(relative);
+      out.push_back(std::move(scanned));
+    }
+
+    if (descend) {
+      const int child = ::openat(parent, name,
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      if (child < 0) throwScanIncomplete(rootPath, errno);
+      relative += '/';
+      scanProviderDirectory(child, rootPath, base, relative, out, stop_token,
+                            stop);
+    }
+    relative.resize(mark);
+  }
+}
+
+// Scans provider roots on a small thread pool while the caller consumes them
+// strictly in priority order. Workers stay at most kLookahead roots ahead so
+// a large modlist never holds every provider's listing at once.
+class ProviderScanner
+{
+public:
+  ProviderScanner(const std::vector<Root>& roots, std::stop_token stop_token)
+      : m_roots(roots), m_results(roots.size()), m_stop_token(stop_token)
+  {
+    const unsigned int hardware =
+        std::max(1u, std::thread::hardware_concurrency());
+    // Directory scanning waits on metadata I/O more than CPU; a few extra
+    // threads help cold caches and network filesystems.
+    const std::size_t workerCount = std::min<std::size_t>(
+        roots.size(), std::clamp<unsigned int>(hardware, 4u, 32u));
+    m_workers.reserve(workerCount);
+    try {
+      for (std::size_t worker = 0; worker < workerCount; ++worker) {
+        m_workers.emplace_back([this] { run(); });
+      }
+    } catch (...) {
+      shutdown();
+      throw;
+    }
+  }
+
+  ~ProviderScanner() { shutdown(); }
+
+  ProviderScanner(const ProviderScanner&) = delete;
+  ProviderScanner& operator=(const ProviderScanner&) = delete;
+
+  // Blocks until root `index` is scanned, then hands its entries over. A scan
+  // error is rethrown here, when the caller reaches that provider.
+  std::vector<ScannedEntry> take(std::size_t index)
+  {
+    std::unique_lock lock(m_mutex);
+    while (!m_results[index].done) {
+      m_condition.wait_for(lock, std::chrono::milliseconds(100));
+      throwIfCancelled(m_stop_token);
+    }
+    ScannedRoot result = std::move(m_results[index]);
+    m_results[index] = {};
+    m_results[index].done = true;
+    m_consumed = index + 1;
+    lock.unlock();
+    m_condition.notify_all();
+    if (result.error != nullptr) std::rethrow_exception(result.error);
+    return std::move(result.entries);
+  }
+
+private:
+  static constexpr std::size_t kLookahead = 64;
+
+  void run()
+  {
+    for (;;) {
+      std::size_t index = 0;
+      {
+        std::unique_lock lock(m_mutex);
+        m_condition.wait(lock, [this] {
+          return m_stop || m_next >= m_roots.size() ||
+                 m_next < m_consumed + kLookahead;
+        });
+        if (m_stop || m_next >= m_roots.size()) return;
+        index = m_next++;
+      }
+      ScannedRoot result;
+      try {
+        result.entries = scanRoot(m_roots[index]);
+      } catch (...) {
+        result.entries.clear();
+        result.error = std::current_exception();
+      }
+      result.done = true;
+      {
+        std::scoped_lock lock(m_mutex);
+        m_results[index] = std::move(result);
+      }
+      m_condition.notify_all();
+    }
+  }
+
+  std::vector<ScannedEntry> scanRoot(const Root& root)
+  {
+    std::vector<ScannedEntry> entries;
+    struct stat rootMetadata {};
+    if (::stat(root.path.c_str(), &rootMetadata) != 0) {
+      const int saved = errno;
+      if (saved == ENOENT && root.missing_is_empty) {
+        // An absent Overwrite directory is a valid empty provider. Enabled
+        // mod roots and the game's backing Data root must remain available;
+        // treating a missing configured root as empty could silently drop
+        // content and prune its reusable cache rows.
+        return entries;
+      }
+      if (saved == ENOENT) {
+        throw std::runtime_error("Enabled VFS provider root is missing: " +
+                                 root.path);
+      }
+      throw std::runtime_error("Unable to inspect VFS provider " + root.path +
+                               ": " + std::strerror(saved));
+    }
+    if (!S_ISDIR(rootMetadata.st_mode)) {
+      throw std::runtime_error("VFS provider root is not a directory: " +
+                               root.path);
+    }
+    const int descriptor =
+        ::open(root.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (descriptor < 0) {
+      const int saved = errno;
+      throw std::runtime_error("Unable to begin scanning VFS provider " +
+                               root.path + ": " + std::strerror(saved));
+    }
+    std::string base = root.path;
+    if (base.empty() || base.back() != '/') base += '/';
+    std::string relative;
+    scanProviderDirectory(descriptor, root.path, base, relative, entries,
+                          m_stop_token, m_stop_flag);
+    return entries;
+  }
+
+  void shutdown()
+  {
+    {
+      std::scoped_lock lock(m_mutex);
+      m_stop = true;
+    }
+    m_stop_flag.store(true, std::memory_order_relaxed);
+    m_condition.notify_all();
+    for (std::thread& worker : m_workers) {
+      if (worker.joinable()) worker.join();
+    }
+  }
+
+  const std::vector<Root>& m_roots;
+  std::vector<ScannedRoot> m_results;
+  std::stop_token m_stop_token;
+  std::vector<std::thread> m_workers;
+  std::mutex m_mutex;
+  std::condition_variable m_condition;
+  std::size_t m_next = 0;
+  std::size_t m_consumed = 0;
+  bool m_stop = false;
+  std::atomic<bool> m_stop_flag{false};
+};
+
 void hashBytes(blake3_hasher& hasher, const void* data, size_t size)
 {
   blake3_hasher_update(&hasher, data, size);
@@ -512,14 +756,18 @@ void hashU64(blake3_hasher& hasher, uint64_t value)
 // A local cache identity, not a digest of archive contents. The filesystem
 // fingerprint is also checked around parsing so a changing archive cannot
 // publish its member list under an earlier identity.
+//
+// st_dev is left out: btrfs gives each subvolume an anonymous device number
+// at mount time, so it changes between boots and would re-parse every archive
+// on the first launch after a reboot. The path plus inode, size and times
+// still pin the file.
 VfsDigest archiveIdentity(const std::string& path, const struct stat& metadata)
 {
   blake3_hasher hasher;
   blake3_hasher_init(&hasher);
-  constexpr char domain[] = "fluorine.vfs.archive-metadata.v1";
+  constexpr char domain[] = "fluorine.vfs.archive-metadata.v2";
   hashBytes(hasher, domain, sizeof(domain) - 1);
   hashString(hasher, catalogRootIdentity(path));
-  hashU64(hasher, metadata.st_dev);
   hashU64(hasher, metadata.st_ino);
   hashU64(hasher, metadata.st_size);
   hashU64(hasher, metadata.st_mode & 07777);
@@ -1269,7 +1517,11 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
     const auto providersStart = std::chrono::steady_clock::now();
     state.phase = VfsCatalogPhase::Metadata;
     reportProgress();
-    for (const Root& root : roots) {
+    // Provider trees are walked in parallel; results are merged below in
+    // priority order, so the tree is the same as a sequential walk.
+    ProviderScanner scanner(roots, stop_token);
+    for (std::size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
+      const Root& root = roots[rootIndex];
       throwIfCancelled(stop_token);
       state.phase = VfsCatalogPhase::Metadata;
       state.current_root = root.path;
@@ -1278,7 +1530,8 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
       state.current_provider.origin = root.origin;
       reportProgress();
       throwIfCancelled(stop_token);
-      const std::string rootPrefix = fs::path(root.path).string();
+      std::string rootBase = root.path;
+      if (rootBase.empty() || rootBase.back() != '/') rootBase += '/';
       std::vector<PendingCatalogFile> pendingFiles;
       std::unordered_map<std::string, CachedCatalogFile> cachedFiles;
       std::unordered_set<std::string> seenFiles;
@@ -1333,133 +1586,88 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
         }
       }
 
-      struct stat rootMetadata {};
-      bool rootExists = true;
-      if (::stat(root.path.c_str(), &rootMetadata) != 0) {
-        const int saved = errno;
-        if (saved == ENOENT && root.missing_is_empty) {
-          // An absent Overwrite directory is a valid empty provider. Enabled
-          // mod roots and the game's backing Data root must remain available;
-          // treating a missing configured root as empty could silently drop
-          // content and prune its reusable cache rows.
-          rootExists = false;
-        } else if (saved == ENOENT) {
-          throw std::runtime_error(
-              "Enabled VFS provider root is missing: " + root.path);
+      for (ScannedEntry& entry : scanner.take(rootIndex)) {
+        throwIfCancelled(stop_token);
+        if (entry.is_directory) {
+          tree.root.insertNormalizedDirectory(entry.relative, entry.normalized);
+          visibleArchives.erase(entry.normalized);
+          ++tree.dir_count;
+          continue;
+        }
+        const struct stat& st = entry.metadata;
+        ++state.files_scanned;
+        ++state.current_provider.files_scanned;
+        const std::string& normalized = entry.normalized;
+        seenFiles.insert(normalized);
+        const int64_t mtimeNs = timespecNs(st.st_mtim);
+        const int64_t ctimeNs = timespecNs(st.st_ctim);
+        std::optional<VfsDigest> digest;
+        bool reuseRow = false;
+
+        const auto cached = cachedFiles.find(normalized);
+        if (cached != cachedFiles.end()) {
+          const CachedCatalogFile& old = cached->second;
+          const bool deviceMatches = old.device == st.st_dev;
+          const bool inodeMatches = old.inode == st.st_ino;
+          const bool sizeMatches = old.size == st.st_size;
+          const bool modeMatches = old.mode == (st.st_mode & 07777);
+          const bool mtimeMatches = old.mtime_ns == mtimeNs;
+          const bool ctimeMatches = old.ctime_ns == ctimeNs;
+          // The device number is recorded but not compared. On btrfs
+          // it is assigned per subvolume at mount time and changes
+          // between boots, which made the first launch after every
+          // reboot rewrite the whole catalog. Like git, rely on the
+          // path, inode, size and nanosecond times instead.
+          reuseRow = inodeMatches && sizeMatches &&
+                      modeMatches && mtimeMatches && ctimeMatches &&
+                      (m_mode == VfsCatalogMode::Metadata || old.has_digest);
+          if (reuseRow) {
+            if (old.has_digest) digest = old.digest;
+          } else {
+            ++state.fingerprint_misses;
+            ++state.current_provider.fingerprint_misses;
+            if (!deviceMatches) {
+              ++state.fingerprint_device_mismatches;
+              ++state.current_provider.fingerprint_device_mismatches;
+            }
+            if (!inodeMatches) {
+              ++state.fingerprint_inode_mismatches;
+              ++state.current_provider.fingerprint_inode_mismatches;
+            }
+            if (!sizeMatches) {
+              ++state.fingerprint_size_mismatches;
+              ++state.current_provider.fingerprint_size_mismatches;
+            }
+            if (!modeMatches) {
+              ++state.fingerprint_mode_mismatches;
+              ++state.current_provider.fingerprint_mode_mismatches;
+            }
+            if (!mtimeMatches) {
+              ++state.fingerprint_mtime_mismatches;
+              ++state.current_provider.fingerprint_mtime_mismatches;
+            }
+            if (!ctimeMatches) {
+              ++state.fingerprint_ctime_mismatches;
+              ++state.current_provider.fingerprint_ctime_mismatches;
+            }
+            if (!old.has_digest && m_mode == VfsCatalogMode::VerifyContents) {
+              ++state.fingerprint_missing_digests;
+              ++state.current_provider.fingerprint_missing_digests;
+            }
+          }
         } else {
-          throw std::runtime_error("Unable to inspect VFS provider " + root.path +
-                                   ": " + std::strerror(saved));
+          ++state.fingerprint_misses;
+          ++state.fingerprint_uncached;
+          ++state.current_provider.fingerprint_misses;
+          ++state.current_provider.fingerprint_uncached;
         }
-      } else if (!S_ISDIR(rootMetadata.st_mode)) {
-        throw std::runtime_error("VFS provider root is not a directory: " +
-                                 root.path);
-      }
 
-      if (rootExists) {
-        ec.clear();
-        fs::recursive_directory_iterator it(
-            root.path, fs::directory_options::none, ec);
-        const fs::recursive_directory_iterator end;
-        if (ec) {
-          throw std::runtime_error("Unable to begin scanning VFS provider " +
-                                   root.path + ": " + ec.message());
-        }
-        while (it != end) {
-          throwIfCancelled(stop_token);
-          const fs::directory_entry& entry = *it;
-          const std::string full = entry.path().string();
-          const std::string relative = fastRelative(full, rootPrefix);
-          if (!relative.empty() && relative != "meta.ini") {
-            struct stat st {};
-            if (::lstat(full.c_str(), &st) != 0) {
-              const int saved = errno;
-              throw std::runtime_error(
-                  "Unable to inspect VFS provider entry " + full + ": " +
-                  std::strerror(saved));
-            }
-            const auto components = splitPath(relative);
-            if (S_ISDIR(st.st_mode)) {
-              tree.root.insertDirectory(components);
-              visibleArchives.erase(normalizeForLookup(relative));
-              ++tree.dir_count;
-            } else if (S_ISREG(st.st_mode)) {
-              ++state.files_scanned;
-              ++state.current_provider.files_scanned;
-              const std::string normalized = normalizeForLookup(relative);
-              seenFiles.insert(normalized);
-              const int64_t mtimeNs = timespecNs(st.st_mtim);
-              const int64_t ctimeNs = timespecNs(st.st_ctim);
-              std::optional<VfsDigest> digest;
-              bool reuseRow = false;
-
-              const auto cached = cachedFiles.find(normalized);
-              if (cached != cachedFiles.end()) {
-                const CachedCatalogFile& old = cached->second;
-                const bool deviceMatches = old.device == st.st_dev;
-                const bool inodeMatches = old.inode == st.st_ino;
-                const bool sizeMatches = old.size == st.st_size;
-                const bool modeMatches = old.mode == (st.st_mode & 07777);
-                const bool mtimeMatches = old.mtime_ns == mtimeNs;
-                const bool ctimeMatches = old.ctime_ns == ctimeNs;
-                reuseRow = deviceMatches && inodeMatches && sizeMatches &&
-                            modeMatches && mtimeMatches && ctimeMatches &&
-                            (m_mode == VfsCatalogMode::Metadata || old.has_digest);
-                if (reuseRow) {
-                  if (old.has_digest) digest = old.digest;
-                } else {
-                  ++state.fingerprint_misses;
-                  ++state.current_provider.fingerprint_misses;
-                  if (!deviceMatches) {
-                    ++state.fingerprint_device_mismatches;
-                    ++state.current_provider.fingerprint_device_mismatches;
-                  }
-                  if (!inodeMatches) {
-                    ++state.fingerprint_inode_mismatches;
-                    ++state.current_provider.fingerprint_inode_mismatches;
-                  }
-                  if (!sizeMatches) {
-                    ++state.fingerprint_size_mismatches;
-                    ++state.current_provider.fingerprint_size_mismatches;
-                  }
-                  if (!modeMatches) {
-                    ++state.fingerprint_mode_mismatches;
-                    ++state.current_provider.fingerprint_mode_mismatches;
-                  }
-                  if (!mtimeMatches) {
-                    ++state.fingerprint_mtime_mismatches;
-                    ++state.current_provider.fingerprint_mtime_mismatches;
-                  }
-                  if (!ctimeMatches) {
-                    ++state.fingerprint_ctime_mismatches;
-                    ++state.current_provider.fingerprint_ctime_mismatches;
-                  }
-                  if (!old.has_digest && m_mode == VfsCatalogMode::VerifyContents) {
-                    ++state.fingerprint_missing_digests;
-                    ++state.current_provider.fingerprint_missing_digests;
-                  }
-                }
-              } else {
-                ++state.fingerprint_misses;
-                ++state.fingerprint_uncached;
-                ++state.current_provider.fingerprint_misses;
-                ++state.current_provider.fingerprint_uncached;
-              }
-
-              pendingFiles.push_back({entry.path(), full, relative,
-                                      normalized, st, digest, reuseRow});
-              if (progress && (state.files_scanned % 2048 == 0)) {
-                reportProgress();
-              }
-            }
-          }
-
-          ec.clear();
-          it.increment(ec);
-          throwIfCancelled(stop_token);
-          if (ec) {
-            throw std::runtime_error("Unable to complete scan of VFS provider " +
-                                     root.path + ": " + ec.message());
-          }
+        pendingFiles.push_back({rootBase + entry.relative,
+                                std::move(entry.relative),
+                                std::move(entry.normalized), st, digest,
+                                reuseRow});
+        if (progress && (state.files_scanned % 2048 == 0)) {
+          reportProgress();
         }
       }
 
@@ -1534,12 +1742,12 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
 
         const std::string storedPath =
             root.backing ? file.relative : file.full;
-        tree.root.insertFile(splitPath(file.relative), storedPath,
+        tree.root.insertNormalizedFile(file.relative, file.normalized, storedPath,
                              static_cast<uint64_t>(st.st_size),
                              timePoint(st.st_mtim), root.origin, root.backing,
                              st.st_mode & 07777, file.digest);
         ++tree.file_count;
-        if (isBethesdaArchive(file.relative)) {
+        if (isNormalizedBethesdaArchive(file.normalized)) {
           const VfsDigest identity = archiveIdentity(file.full, st);
           archiveCandidates.insert_or_assign(identity, file.full);
           visibleArchives.insert_or_assign(file.normalized, identity);

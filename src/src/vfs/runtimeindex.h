@@ -55,6 +55,9 @@ public:
 
   VfsIndexedLookup lookup(uint64_t parent, const std::string& name) const;
   std::optional<VfsIndexedNode> node(uint64_t ino) const;
+  // Same answer as node(ino)->is_directory without copying the node's paths.
+  // Wine asks this through FS_IOC_GETFLAGS after every failed file probe.
+  bool isDirectory(uint64_t ino) const;
 
   void publish(uint64_t parent, const std::string& name,
                const VfsIndexedNode& node);
