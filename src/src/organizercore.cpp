@@ -2892,6 +2892,103 @@ bool OrganizerCore::checkGameRegistryKey()
   return true;
 }
 
+bool OrganizerCore::confirmLongPaths(const QFileInfo& binary,
+                                     const QString& profileName,
+                                     const QString& customOverwrite)
+{
+  static const QString rememberKey = QStringLiteral("longPathsWarning");
+
+  if (QuestionBoxMemory::getMemory(rememberKey, binary.fileName()) ==
+      QDialogButtonBox::Yes) {
+    return true;
+  }
+
+  // Disabling a mod can expose another mod's copy of the same file, so the
+  // remounted tree is checked again.
+  while (!m_USVFS.longPaths().empty()) {
+    QList<unsigned int> modsToDisable;
+    QStringList details;
+    size_t fileCount = 0;
+
+    for (const auto& group : m_USVFS.longPaths()) {
+      const QString name = QString::fromStdString(group.origin);
+      fileCount += group.files.size();
+      details << QStringLiteral("%1: %2")
+                     .arg(QString::fromStdString(longPathGroupName(group)))
+                     .arg(group.files.size());
+
+      // Only the active profile can be changed here, and the launch fails if its
+      // designated output mod is disabled.
+      if (group.is_mod && name != customOverwrite && m_CurrentProfile != nullptr &&
+          m_CurrentProfile->name() == profileName) {
+        const unsigned int index = ModInfo::getIndex(name);
+        if (index != UINT_MAX && m_CurrentProfile->modEnabled(index) &&
+            !ModInfo::getByIndex(index)->alwaysEnabled()) {
+          modsToDisable.append(index);
+        }
+      }
+    }
+
+    const QString program = binary.fileName();
+    TaskDialog dialog(m_UserInterface ? m_UserInterface->mainWindow() : nullptr,
+                      tr("Long file paths"));
+    dialog.main(tr("Some of your files are over the Windows path length limit"))
+        .content(tr("Files with paths over the limit: %1. Windows programs normally "
+                    "support paths of up to 260 characters. Longer ones can cause "
+                    "problems or crashes in some programs, such as Creation Kit.")
+                     .arg(fileCount))
+        .details(details.join('\n'))
+        .icon(QMessageBox::Warning)
+        .button({tr("View the log"), tr("Lists every affected file."),
+                 QMessageBox::Open});
+    if (!modsToDisable.isEmpty()) {
+      dialog.button({tr("Disable affected mods (%1) and launch %2")
+                         .arg(modsToDisable.size())
+                         .arg(program),
+                     tr("The mods stay disabled until you enable them again."),
+                     QMessageBox::Apply});
+    }
+    const auto choice =
+        dialog.button({tr("Launch %1 anyway").arg(program), QMessageBox::Yes})
+            .button({tr("Launch and don't warn again for %1").arg(program),
+                     QMessageBox::YesToAll})
+            .button({tr("Cancel"), QMessageBox::Cancel})
+            .exec();
+
+    switch (choice) {
+    case QMessageBox::Open:
+      shell::Open(FuseConnector::longPathsLog());
+      break;
+
+    case QMessageBox::Apply:
+      for (const unsigned int index : modsToDisable) {
+        log::info("disabling mod '{}' because of long file paths",
+                  ModInfo::getByIndex(index)->name());
+      }
+      // Unmount first: the plugin list must not be refreshed from a Data folder
+      // that still shows the disabled mods.
+      m_USVFS.unmount();
+      m_CurrentProfile->setModsEnabled({}, modsToDisable);
+      saveCurrentProfile();
+      m_CurrentProfile->writeModlistNow(true);
+      m_USVFS.updateMapping(fileMapping(profileName, customOverwrite));
+      break;
+
+    case QMessageBox::YesToAll:
+      QuestionBoxMemory::setFileMemory(rememberKey, program, QDialogButtonBox::Yes);
+      return true;
+
+    case QMessageBox::Yes:
+      return true;
+
+    default:
+      return false;
+    }
+  }
+
+  return true;
+}
+
 bool OrganizerCore::beforeRun(
     const QFileInfo& binary, const QDir& cwd, const QString& arguments,
     const QString& profileName, const QString& customOverwrite,
@@ -3043,6 +3140,11 @@ bool OrganizerCore::beforeRun(
       m_USVFS.updateMapping(fileMapping(profileName, customOverwrite));
       m_USVFS.updateForcedLibraries(forcedLibraries);
       log::debug("beforeRun: using FUSE backend");
+      if (useProton && !confirmLongPaths(binary, profileName, customOverwrite)) {
+        log::info("launch cancelled from the long path warning");
+        m_USVFS.unmount();
+        return false;
+      }
     } else {
       log::debug("beforeRun: skipping organizer VFS; managed game manages its own "
                  "VFS (usesVFS=false)");

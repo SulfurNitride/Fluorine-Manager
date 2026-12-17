@@ -666,6 +666,27 @@ target_link_libraries(test_vfs_index PRIVATE
 )
 add_test(NAME test_vfs_index COMMAND test_vfs_index)
 
+# Files whose Windows path exceeds MAX_PATH, grouped by mod
+add_executable(test_longpaths EXCLUDE_FROM_ALL
+    test_longpaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/longpaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfstree.cpp
+)
+set_target_properties(test_longpaths PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_longpaths PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_longpaths PRIVATE
+    utf8proc
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_longpaths COMMAND test_longpaths)
+
 # ---------------------------------------------------------------------------
 # Persistent VFS catalog / BLAKE3 verification tests
 # ---------------------------------------------------------------------------
@@ -1257,7 +1278,7 @@ add_custom_target(fluorine-tests
             test_vfs_runtime_index
             test_gamebryo_save_compression
             test_game_save_migration test_gamepath
-            test_vfs_catalog test_vfs_index
+            test_vfs_catalog test_vfs_index test_longpaths
             test_staging_promotion test_clf3_nxm_broker test_clf3_install
             test_openmw_settings test_openmw_settings_tab)
     if(TARGET test_python_module_switch)

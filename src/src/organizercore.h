@@ -322,6 +322,12 @@ public:
 
   bool checkGameRegistryKey();
 
+  // Asks what to do about files over Windows' path length limit once the VFS is
+  // mounted for a launch. May disable mods and remount. Returns false if the user
+  // cancelled the launch.
+  bool confirmLongPaths(const QFileInfo& binary, const QString& profileName,
+                        const QString& customOverwrite);
+
   void afterRun(const QFileInfo& binary, int exitCode);
 
   static ProcessRunner::Results

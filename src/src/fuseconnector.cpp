@@ -6,6 +6,7 @@
 #include "mountpathutils.h"
 #include "settings.h"
 #include "sleepinhibitor.h"
+#include "vfs/longpaths.h"
 #include "vfs/rootlocatordeployment.h"
 #include "vfscatalogjob.h"
 #include "vfs/vfscatalog.h"
@@ -32,6 +33,7 @@
 #include <QVariant>
 
 #include <iplugingame.h>
+#include <utility.h>
 
 #include <algorithm>
 #include <cctype>
@@ -81,6 +83,76 @@ std::string digestPrefix(const VfsDigest& digest)
     result[i * 2 + 1] = hex[digest[i] & 0x0f];
   }
   return result;
+}
+
+// Warn about files whose Windows path does not fit in MAX_PATH. Wine lists such
+// files normally, but programs with fixed-size path buffers (Creation Kit) can
+// crash on them. The log gets one line per mod; every affected file is written to
+// logs/long_paths.log, which is removed again once nothing is affected.
+std::vector<LongPathGroup> reportLongPaths(const VfsTree& tree,
+                                           const std::string& dataDir)
+{
+  const QString root    = MOBase::toWinePath(QString::fromStdString(dataDir));
+  const QString modsDir = QDir::cleanPath(
+      QDir::fromNativeSeparators(Settings::instance().paths().mods()));
+  auto groups = findLongPaths(tree, static_cast<size_t>(root.size()),
+                              modsDir.toStdString());
+  const QString logPath = FuseConnector::longPathsLog();
+
+  if (groups.empty()) {
+    QFile::remove(logPath);
+    return groups;
+  }
+
+  const auto displayName = [](const LongPathGroup& group) {
+    return QString::fromStdString(longPathGroupName(group));
+  };
+
+  size_t total = 0;
+  QString report;
+  QTextStream out(&report);
+  for (const auto& group : groups) {
+    total += group.files.size();
+    out << "\n[" << displayName(group) << "] " << group.files.size()
+        << " file(s)\n";
+    for (const auto& file : group.files) {
+      out << "  " << file.length << "  " << root << '\\'
+          << QString::fromStdString(file.relative_path).replace('/', '\\') << '\n';
+    }
+  }
+  out.flush();
+
+  QDir().mkpath(QFileInfo(logPath).absolutePath());
+  QSaveFile file(logPath);
+  const QByteArray contents =
+      QStringLiteral("%1 file(s) have a Windows path longer than %2 characters.\n"
+                     "Some programs, such as Creation Kit, can crash on them. Shorten the "
+                     "file or folder names, move the game to a shorter path, or disable "
+                     "the mod while using the affected program.\n"
+                     "The number before each path is its length.\n")
+          .arg(total)
+          .arg(kMaxWindowsPathLength)
+          .toUtf8() +
+      report.toUtf8();
+  const bool saved = file.open(QIODevice::WriteOnly) &&
+                     file.write(contents) == contents.size() && file.commit();
+
+  constexpr size_t modLogLimit = 20;
+  for (size_t i = 0; i < std::min(modLogLimit, groups.size()); ++i) {
+    log::warn("Long paths: '{}' has {} file(s) over {} characters",
+              displayName(groups[i]), groups[i].files.size(),
+              kMaxWindowsPathLength);
+  }
+  if (groups.size() > modLogLimit) {
+    log::warn("Long paths: {} more mod(s) affected", groups.size() - modLogLimit);
+  }
+  if (saved) {
+    log::warn("Long paths: some programs, such as Creation Kit, can crash on these "
+              "files. Full list: {}", logPath);
+  } else {
+    log::warn("Long paths: could not write '{}': {}", logPath, file.errorString());
+  }
+  return groups;
 }
 
 bool isMountPoint(const QString& path)
@@ -836,6 +908,8 @@ bool FuseConnector::mount(
     stampPluginTimestamps(*tree, m_pluginLoadOrder);
   }
 
+  m_longPaths = reportLongPaths(*tree, m_dataDirPath);
+
   const auto publicationStart = std::chrono::steady_clock::now();
   if (catalogProgress) {
     QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
@@ -1273,6 +1347,11 @@ void FuseConnector::unmount()
   }
 }
 
+QString FuseConnector::longPathsLog()
+{
+  return qApp->property("dataPath").toString() + "/logs/long_paths.log";
+}
+
 bool FuseConnector::isMounted() const
 {
   return m_mounted;
@@ -1399,6 +1478,8 @@ void FuseConnector::rebuild(
   if (!m_pluginLoadOrder.empty()) {
     stampPluginTimestamps(*newTree, m_pluginLoadOrder);
   }
+
+  m_longPaths = reportLongPaths(*newTree, m_dataDirPath);
 
   publishIndex(*newTree, catalogResult);
 
