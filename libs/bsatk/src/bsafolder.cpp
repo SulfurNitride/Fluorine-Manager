@@ -144,6 +144,29 @@ std::string Folder::getFullPath() const
   }
 }
 
+void Folder::replacePlaceholder(const std::string& name, Folder::Ptr folder)
+{
+  folder->m_Name   = name;
+  folder->m_Parent = this;
+
+  Folder::Ptr existing = m_SubFoldersByName.at(name);
+  if (!existing->m_Files.empty()) {
+    // A second record for the same folder. Keep both, so each one still reads
+    // its own file names.
+    m_SubFolders.push_back(folder);
+    return;
+  }
+
+  folder->m_SubFolders       = std::move(existing->m_SubFolders);
+  folder->m_SubFoldersByName = std::move(existing->m_SubFoldersByName);
+  for (const Folder::Ptr& child : folder->m_SubFolders) {
+    child->m_Parent = folder.get();
+  }
+
+  std::replace(m_SubFolders.begin(), m_SubFolders.end(), existing, folder);
+  m_SubFoldersByName[name] = folder;
+}
+
 void Folder::addFolderInt(Folder::Ptr folder)
 {
   std::filesystem::path path = archivePath(folder->m_Name);
@@ -168,6 +191,12 @@ void Folder::addFolderInt(Folder::Ptr folder)
   }
 
   if (m_SubFoldersByName.contains(firstStr)) {
+    if (remaining.empty()) {
+      // Folder records are stored in hash order, so a subfolder may already have
+      // created a placeholder for this one.
+      replacePlaceholder(firstStr, folder);
+      return;
+    }
     // remove the matched part of the path and recurse
     folder->m_Name = remaining.string();
     m_SubFoldersByName.at(firstStr)->addFolderInt(folder);

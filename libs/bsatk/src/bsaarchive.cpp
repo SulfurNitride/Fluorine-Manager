@@ -618,8 +618,6 @@ void Archive::getDX10Header(DirectX::DDS_HEADER_DXT10& DX10Header, File::Ptr fil
   DX10Header.miscFlags2        = 0;
 }
 
-static const BSAULong CHUNK_SIZE = 128 * 1024;
-
 EErrorCode Archive::extractDirect(File::Ptr file, std::ostream& outFile) const
 {
   EErrorCode result = ERROR_NONE;
@@ -679,18 +677,7 @@ EErrorCode Archive::extractDirect(File::Ptr file, std::ostream& outFile) const
     if (result == ERROR_NONE)
       outFile.write(reinterpret_cast<char*>(buffer.get()), size);
   }
-  std::unique_ptr<char[]> inBuffer(new char[CHUNK_SIZE]);
-
-  try {
-    BSAULong sizeLeft = file->m_FileSize;
-
-    while (sizeLeft > 0) {
-      int chunkSize = (std::min)(sizeLeft, CHUNK_SIZE);
-      m_File.read(inBuffer.get(), chunkSize);
-      outFile.write(inBuffer.get(), chunkSize);
-      sizeLeft -= chunkSize;
-    }
-  } catch (const std::exception&) {
+  if (!m_File) {
     result = ERROR_INVALIDDATA;
   }
   return result;

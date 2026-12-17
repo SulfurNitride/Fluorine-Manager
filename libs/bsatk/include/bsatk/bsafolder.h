@@ -124,6 +124,14 @@ private:
   void addFolderInt(Folder::Ptr folder);
 
   /**
+   * put a folder read from the archive in place of the placeholder that one of its
+   * subfolders created, taking over the placeholder's subfolders
+   * @param name name of the existing direct subfolder
+   * @param folder the folder to insert
+   */
+  void replacePlaceholder(const std::string& name, Folder::Ptr folder);
+
+  /**
    * recursive function that returns an existing folder match or generates the structure
    * for a new folder
    * @param folder folder to find or create
