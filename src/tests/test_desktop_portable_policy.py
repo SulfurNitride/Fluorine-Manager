@@ -90,7 +90,14 @@ class DesktopPortablePolicyTests(unittest.TestCase):
         self.assertNotIn("export FONTCONFIG_FILE=", packaging)
         self.assertNotIn("export FONTCONFIG_PATH=", packaging)
 
-    def test_upgrade_retires_stale_fontconfig_without_removing_other_files(self):
+    def test_opengl_front_end_remains_host_owned(self):
+        packaging = (ROOT / "docker/build-inner.sh").read_text(encoding="utf-8")
+        self.assertIn('SKIP_PATTERN="${SKIP_PATTERN}|libOpenGL\\.so"', packaging)
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        before_dependencies = cmake.split("add_subdirectory(", 1)[0]
+        self.assertIn("set(OpenGL_GL_PREFERENCE LEGACY)", before_dependencies)
+
+    def test_upgrade_retires_stale_host_libraries_without_removing_other_files(self):
         packaging = (ROOT / "docker/build-inner.sh").read_text(encoding="utf-8")
         cleanup = packaging.split(
             "# Overlay updates preserve files within lib/", 1
@@ -99,7 +106,7 @@ class DesktopPortablePolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="fluorine desktop ") as directory:
             library = Path(directory) / "lib"
             library.mkdir()
-            for name in ("libfontconfig.so.1.12.0", "libcustom.so", "user-notes.txt"):
+            for name in ("libfontconfig.so.1.12.0", "libOpenGL.so.0", "libcustom.so", "user-notes.txt"):
                 (library / name).write_text("preserve unrelated data", encoding="utf-8")
             (library / "libfontconfig.so.1").symlink_to("libfontconfig.so.1.12.0")
             environment = dict(os.environ, BIN_DST=directory)

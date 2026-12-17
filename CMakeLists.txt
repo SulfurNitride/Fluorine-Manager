@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
 project(ModOrganizer2 VERSION 2.5.3 LANGUAGES C CXX)
 
+# Link Qt's GL dependency as libGL, the library the official Qt builds use.
+# The GLVND default splits it into libGLX + libOpenGL, and a libOpenGL loaded
+# ahead of libGL takes over Qt's own GL calls.
+set(OpenGL_GL_PREFERENCE LEGACY)
+
 # ---------------------------------------------------------------------------
 # Fluorine Manager version (distinct from the MO2 engine version above).
 # ---------------------------------------------------------------------------

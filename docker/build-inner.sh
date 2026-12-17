@@ -272,6 +272,9 @@ SKIP_PATTERN="linux-vdso|ld-linux|libc\.so|libm\.so|libdl\.so|librt\.so|libpthre
 # GBM loads the host's Mesa/DRI backend and must match it too. Bundling the
 # builder's libgbm makes Wayland look for drivers under the builder's libdir.
 SKIP_PATTERN="${SKIP_PATTERN}|libGL\.so|libEGL|libGLX|libGLdispatch|libgbm|libdrm|libvulkan|libX11|libxcb|libwayland-client|libwayland-server|libwayland-cursor|libwayland-egl|libxkbcommon"
+# libOpenGL is the front end of the host's libGLdispatch. A bundled copy returns
+# nothing from glGetString, so Qt treats every context as OpenGL 2.0.
+SKIP_PATTERN="${SKIP_PATTERN}|libOpenGL\.so"
 # libpython — user provides via system Python; do not bundle.
 SKIP_PATTERN="${SKIP_PATTERN}|libpython"
 # OpenSSL should come from the host so we don't pin users to a stale TLS stack.
@@ -791,7 +794,8 @@ fi
 # from the installed directory or when the bundle version has not changed.
 # GBM must match the host's Mesa/DRI drivers; TLS uses the host OpenSSL runtime.
 # Fontconfig must also match the host configuration it parses.
-rm -f "${BIN_DST}"/lib/libgbm.so* \
+# libOpenGL must match the host's libGLdispatch.
+rm -f "${BIN_DST}"/lib/libgbm.so* "${BIN_DST}"/lib/libOpenGL.so* \
       "${BIN_DST}"/lib/libssl.so* "${BIN_DST}"/lib/libcrypto.so* \
       "${BIN_DST}"/lib/libfontconfig.so* 2>/dev/null || true
 # Retire partial NSS/NSPR bundles too, including copies from older installers.
@@ -905,6 +909,23 @@ if find "${OUT_DIR}/lib" -maxdepth 1 \
         \( -name 'libfontconfig.so' -o -name 'libfontconfig.so.*' \) \
         | grep -q .; then
     echo "ERROR: portable bundle unexpectedly staged libfontconfig" >&2
+    exit 1
+fi
+
+# Nothing shipped may need libOpenGL: it is not bundled, some distros package it
+# separately from libGL, and loading it first overrides the GL calls Qt makes.
+LIBOPENGL_USERS="$(
+    find "${OUT_DIR}" -type f \( -name '*.so' -o -name '*.so.*' \
+            -o -name ModOrganizer-core -o -name QtWebEngineProcess \) -print0 \
+        | while IFS= read -r -d '' elf; do
+            if readelf -d "${elf}" 2>/dev/null | grep -q 'NEEDED.*\[libOpenGL\.so'; then
+                echo "${elf}"
+            fi
+        done
+)"
+if [ -n "${LIBOPENGL_USERS}" ]; then
+    echo "ERROR: bundle files unexpectedly link libOpenGL:" >&2
+    echo "${LIBOPENGL_USERS}" >&2
     exit 1
 fi
 
