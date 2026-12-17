@@ -326,6 +326,35 @@ QString resolveProtonPath()
   return FluorineConfig::resolvedProtonPath(settings ? settings->filename() : QString());
 }
 
+// Points the launcher at the instance's Wine prefix and Proton; the reason
+// (empty on success) when either is missing. pruneDrives drops drive letters
+// left over from other setups from the prefix first, as a game launch does.
+QString useInstanceProton(ProtonLauncher& launcher, bool pruneDrives)
+{
+  const QString prefixPath = resolvePrefixPath();
+  if (prefixPath.isEmpty()) {
+    return QStringLiteral("No Wine prefix configured - cannot launch game. "
+                          "Configure a prefix in Settings > Proton.");
+  }
+  if (!QDir(QDir(prefixPath).filePath("drive_c")).exists()) {
+    return QStringLiteral("Wine prefix '%1' does not contain drive_c/ - prefix is invalid")
+        .arg(prefixPath);
+  }
+
+  const QString protonPath = resolveProtonPath();
+  if (protonPath.isEmpty()) {
+    return QStringLiteral("Use Proton is enabled, but no Proton version is configured. "
+                          "Select a version in Settings > Wine/Proton.");
+  }
+
+  MOBase::log::info("Using Wine prefix: {}", prefixPath);
+  if (pruneDrives) {
+    pruneExtraDrives(prefixPath);
+  }
+  launcher.setPrefix(prefixPath).setProtonPath(protonPath);
+  return {};
+}
+
 int spawn(const SpawnParameters& sp, env::NativeProcess& process)
 {
   const QString bin = MOBase::normalizePathForHost(sp.binary.absoluteFilePath());
@@ -384,28 +413,10 @@ int spawn(const SpawnParameters& sp, env::NativeProcess& process)
             QSettings().value("fluorine/record_steam_pipelines", true).toBool())
         .setUseSLR(true);
 
-    const QString prefixPath = resolvePrefixPath();
-    if (prefixPath.isEmpty()) {
-      MOBase::log::error("No Wine prefix configured - cannot launch game. "
-                         "Configure a prefix in Settings > Proton.");
-      return ENOENT;
-    } else if (!QDir(QDir(prefixPath).filePath("drive_c")).exists()) {
-      MOBase::log::error("Wine prefix '{}' does not contain drive_c/ - prefix is invalid",
-                         prefixPath);
-      return ENOENT;
-    } else {
-      MOBase::log::info("Using Wine prefix: {}", prefixPath);
-      pruneExtraDrives(prefixPath);
-      launcher.setPrefix(prefixPath);
-    }
-
-    const QString protonPath = resolveProtonPath();
-    if (protonPath.isEmpty()) {
-      log::error("Use Proton is enabled, but no Proton version is configured. "
-                 "Select a version in Settings > Wine/Proton.");
+    if (const QString error = useInstanceProton(launcher, true); !error.isEmpty()) {
+      log::error("{}", error);
       return ENOENT;
     }
-    launcher.setProtonPath(protonPath);
 
     if (!sp.saveBindMountSource.isEmpty() && !sp.saveBindMountTarget.isEmpty()) {
       launcher.setSavesBindMount(sp.saveBindMountSource, sp.saveBindMountTarget);
@@ -650,6 +661,52 @@ env::NativeProcess startBinary(QWidget* parent, const SpawnParameters& sp)
   }
 
   return process;
+}
+
+std::optional<MOBase::WindowsProgramCommand>
+windowsProgramCommand(const QString& program, const QStringList& arguments,
+                      const QString& workingDirectory, const QString& gameDirectory,
+                      QString* error)
+{
+  const auto fail = [error](const QString& reason) {
+    if (error != nullptr) {
+      *error = reason;
+    }
+    return std::nullopt;
+  };
+
+  const QString binary = QFileInfo(MOBase::normalizePathForHost(program)).absoluteFilePath();
+  if (!MOBase::isWindowsProgram(binary)) {
+    return fail(QStringLiteral("'%1' is not a Windows program").arg(program));
+  }
+
+  QString cwd = MOBase::normalizePathForHost(workingDirectory);
+  if (cwd.isEmpty() || !QFileInfo(cwd).isDir()) {
+    cwd = QFileInfo(binary).absolutePath();
+  }
+
+  // A tool beside the game, not the game: no Steam bridge, launch wrappers,
+  // shader cache or saves mount, and "run" joins the prefix's Wine session if
+  // the game is running instead of waiting for the game to exit.
+  ProtonLauncher launcher;
+  launcher.setBinary(binary)
+      .setArguments(MOBase::toWineArguments(arguments))
+      .setWorkingDir(cwd)
+      .setGameDirectory(MOBase::normalizePathForHost(gameDirectory))
+      .setSteamDrm(false)
+      .setUseSLR(true)
+      .setProtonVerb(QStringLiteral("run"));
+
+  if (const QString reason = useInstanceProton(launcher, false); !reason.isEmpty()) {
+    return fail(reason);
+  }
+
+  auto command = launcher.protonCommand();
+  if (!command) {
+    return fail(QStringLiteral("could not build the Proton command for '%1'").arg(binary));
+  }
+  return MOBase::WindowsProgramCommand{command->program, command->arguments,
+                                       command->environment};
 }
 
 QString findJavaInstallation(const QString& jarFile)

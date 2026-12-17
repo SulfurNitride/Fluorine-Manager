@@ -1136,6 +1136,15 @@ add_test(NAME test_executable_shortcut_surface
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_executable_shortcut_surface.py)
 add_test(NAME test_plugin_casefold
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_casefold.py)
+add_test(NAME test_plugin_winexe
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_winexe.py)
+
+add_executable(test_windowsprograms EXCLUDE_FROM_ALL test_windowsprograms.cpp)
+set_target_properties(test_windowsprograms PROPERTIES
+    AUTOMOC OFF CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(test_windowsprograms PRIVATE
+    Qt6::Core mo2::uibase GTest::gtest GTest::gtest_main)
+add_test(NAME test_windowsprograms COMMAND test_windowsprograms)
 
 add_executable(test_logredaction EXCLUDE_FROM_ALL test_logredaction.cpp)
 set_target_properties(test_logredaction PROPERTIES
@@ -1264,7 +1273,7 @@ add_custom_target(fluorine-tests
             test_library_setup_panel
             test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
             test_conflict_sorting test_launch_environment test_audioruntime
-            test_plugincompatibility test_pefileutils test_peversion test_hostprocessenvironment test_curatedguide
+            test_plugincompatibility test_pefileutils test_peversion test_hostprocessenvironment test_windowsprograms test_curatedguide
             test_metainiutils test_fomoddependency test_fomodpaths test_registry_ini test_persistentcookiejar test_fluorineupdater
             test_vfs_backend
             test_fluorineconfigownership

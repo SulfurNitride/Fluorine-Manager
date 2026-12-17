@@ -26,10 +26,13 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include <QList>
 #include <QProcessEnvironment>
 #include <QString>
+#include <QStringList>
 #include <QTextStream>
 #include <QUrl>
 #include <QVariant>
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <set>
 #include <vector>
 #include <cstdint>
@@ -314,6 +317,58 @@ QDLLEXPORT QString toWinePath(const QString& path);
 QDLLEXPORT QString fromWinePath(const QString& path);
 QDLLEXPORT QString normalizePathForHost(const QString& path);
 QDLLEXPORT QString normalizePathForWine(const QString& path);
+
+/**
+ * @brief The arguments with every Linux path in them in Wine form (Z:\...), for
+ *        a Windows program. An argument is converted when it is an absolute path
+ *        that exists, or whose parent folder (other than /) exists, alone or as
+ *        the value of a --name=value option; Windows-style switches such as
+ *        /force are left alone.
+ */
+QDLLEXPORT QStringList toWineArguments(const QStringList& arguments);
+
+/**
+ * @brief True for an existing file that only Wine/Proton can run (.exe, .bat,
+ *        .cmd, .com). Always false on Windows.
+ */
+QDLLEXPORT bool isWindowsProgram(const QString& path);
+
+/**
+ * @brief A host command that runs a Windows program: what to start, with which
+ *        arguments and environment, in place of the program itself.
+ */
+struct WindowsProgramCommand
+{
+  QString program;
+  QStringList arguments;
+  QProcessEnvironment environment;
+};
+
+/**
+ * @brief Turns a Windows program, its arguments and its working directory into
+ *        the command that runs it (through the instance's Proton on Linux);
+ *        nullopt with *error set when it cannot.
+ */
+using WindowsProgramResolver = std::function<std::optional<WindowsProgramCommand>(
+    const QString& program, const QStringList& arguments,
+    const QString& workingDirectory, QString* error)>;
+
+/**
+ * @brief Installs the resolver the application provides; owner identifies the
+ *        caller, so that clearWindowsProgramResolver() from an owner that was
+ *        since replaced leaves its successor's resolver in place.
+ */
+QDLLEXPORT void setWindowsProgramResolver(WindowsProgramResolver resolver,
+                                          const void* owner);
+QDLLEXPORT void clearWindowsProgramResolver(const void* owner);
+
+/**
+ * @brief The command that runs program through the installed resolver; nullopt
+ *        with *error set when none is installed or it cannot run the program.
+ */
+QDLLEXPORT std::optional<WindowsProgramCommand>
+resolveWindowsProgram(const QString& program, const QStringList& arguments,
+                      const QString& workingDirectory, QString* error = nullptr);
 
 QDLLEXPORT void deleteChildWidgets(QWidget* w);
 

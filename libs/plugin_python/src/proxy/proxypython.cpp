@@ -263,6 +263,7 @@ bool ProxyPython::init(IOrganizer* moInfo)
         if (m_MOInfo) {
             m_Runner->enableCaseInsensitivePaths(
                 [organizer = m_MOInfo] { return caseInsensitiveRoots(organizer); });
+            m_Runner->enableWindowsPrograms();
         }
 #endif
     }

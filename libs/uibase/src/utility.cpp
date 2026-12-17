@@ -50,6 +50,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include <format>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 
@@ -823,6 +824,123 @@ QString normalizePathForWine(const QString& path)
   }
   return toWinePath(path);
 #endif
+}
+
+namespace
+{
+#ifndef _WIN32
+// An absolute Linux path a Windows program is meant to open or create: it
+// exists, or its parent folder does. "/" alone and switches such as "/force"
+// (whose parent would be "/") are not paths.
+bool isHostPathArgument(const QString& text)
+{
+  if (!text.startsWith('/') || text.size() < 2 || text.startsWith("//")) {
+    return false;
+  }
+  const QFileInfo info(text);
+  if (info.exists()) {
+    return true;
+  }
+  const QString parent = QDir::cleanPath(info.absolutePath());
+  return parent != QStringLiteral("/") && QFileInfo(parent).isDir();
+}
+#endif
+}  // namespace
+
+QStringList toWineArguments(const QStringList& arguments)
+{
+#ifdef _WIN32
+  return arguments;
+#else
+  static const QRegularExpression option(R"(^(--?[A-Za-z0-9][\w.-]*=)(/.*)$)");
+
+  QStringList converted;
+  converted.reserve(arguments.size());
+  for (const QString& argument : arguments) {
+    if (isHostPathArgument(argument)) {
+      converted.append(toWinePath(argument));
+      continue;
+    }
+    const auto match = option.match(argument);
+    if (match.hasMatch() && isHostPathArgument(match.captured(2))) {
+      converted.append(match.captured(1) + toWinePath(match.captured(2)));
+      continue;
+    }
+    converted.append(argument);
+  }
+  return converted;
+#endif
+}
+
+bool isWindowsProgram(const QString& path)
+{
+#ifdef _WIN32
+  Q_UNUSED(path);
+  return false;
+#else
+  static const QStringList suffixes = {QStringLiteral("exe"), QStringLiteral("bat"),
+                                       QStringLiteral("cmd"), QStringLiteral("com")};
+  const QFileInfo info(path);
+  return info.isFile() && suffixes.contains(info.suffix(), Qt::CaseInsensitive);
+#endif
+}
+
+namespace
+{
+struct WindowsProgramResolverSlot
+{
+  std::mutex mutex;
+  WindowsProgramResolver resolver;
+  const void* owner = nullptr;
+};
+
+WindowsProgramResolverSlot& windowsProgramResolverSlot()
+{
+  static WindowsProgramResolverSlot slot;
+  return slot;
+}
+}  // namespace
+
+void setWindowsProgramResolver(WindowsProgramResolver resolver, const void* owner)
+{
+  auto& slot = windowsProgramResolverSlot();
+  std::scoped_lock lock(slot.mutex);
+  slot.resolver = std::move(resolver);
+  slot.owner    = owner;
+}
+
+void clearWindowsProgramResolver(const void* owner)
+{
+  auto& slot = windowsProgramResolverSlot();
+  std::scoped_lock lock(slot.mutex);
+  if (slot.owner == owner) {
+    slot.resolver = {};
+    slot.owner    = nullptr;
+  }
+}
+
+std::optional<WindowsProgramCommand>
+resolveWindowsProgram(const QString& program, const QStringList& arguments,
+                      const QString& workingDirectory, QString* error)
+{
+  WindowsProgramResolver resolver;
+  {
+    auto& slot = windowsProgramResolverSlot();
+    std::scoped_lock lock(slot.mutex);
+    resolver = slot.resolver;
+  }
+
+  QString reason;
+  std::optional<WindowsProgramCommand> command;
+  if (resolver) {
+    command = resolver(program, arguments, workingDirectory, &reason);
+  } else {
+    reason = QStringLiteral("no instance is loaded to run Windows programs with");
+  }
+  if (!command && error != nullptr) {
+    *error = reason.isEmpty() ? QStringLiteral("unknown error") : reason;
+  }
+  return command;
 }
 
 #ifdef _WIN32

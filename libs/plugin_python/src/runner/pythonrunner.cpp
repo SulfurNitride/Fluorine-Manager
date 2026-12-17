@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -21,12 +24,14 @@
 #include "pybind11_qt/pybind11_qt.h"
 #include <pybind11/embed.h>
 #include <pybind11/functional.h>
+#include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
 #include <uibase/log.h>
 #include <uibase/utility.h>
 
 #include "casefold_source.h"
+#include "winexe_source.h"
 #include "error.h"
 #include "pythonutils.h"
 
@@ -50,6 +55,7 @@ namespace mo2::python {
         bool initialize(std::vector<std::filesystem::path> const& pythonPaths) override;
         void addDllSearchPath(std::filesystem::path const& dllPath) override;
         void enableCaseInsensitivePaths(std::function<QStringList()> roots) override;
+        void enableWindowsPrograms() override;
         bool isInitialized() const override;
 
     private:
@@ -371,6 +377,67 @@ namespace mo2::python {
         catch (const py::error_already_set& ex) {
             // Plugins still load; they just keep POSIX case sensitivity.
             MOBase::log::error("python: failed to enable case-insensitive paths: {}",
+                               ex.what());
+        }
+    }
+
+    void PythonRunner::enableWindowsPrograms()
+    {
+        py::gil_scoped_acquire lock;
+        try {
+            py::module_ sys   = py::module_::import("sys");
+            py::dict modules  = sys.attr("modules");
+            py::object module = modules.attr("get")("fluorine_winexe");
+            if (module.is_none()) {
+                module = py::module_::import("types").attr("ModuleType")(
+                    "fluorine_winexe");
+                py::exec(kWinExeModuleSource, module.attr("__dict__"));
+                modules["fluorine_winexe"] = module;
+            }
+
+            // The resolver lives in the application and outlives every runner.
+            py::object resolver = py::cpp_function(
+                [](const std::string& program, const std::vector<std::string>& arguments,
+                   const std::string& workingDirectory) -> py::dict {
+                    QStringList args;
+                    args.reserve(static_cast<qsizetype>(arguments.size()));
+                    for (const auto& argument : arguments) {
+                        args.append(QString::fromStdString(argument));
+                    }
+
+                    QString error;
+                    std::optional<WindowsProgramCommand> command;
+                    {
+                        py::gil_scoped_release release;
+                        command = resolveWindowsProgram(
+                            QString::fromStdString(program), args,
+                            QString::fromStdString(workingDirectory), &error);
+                    }
+                    if (!command) {
+                        throw std::runtime_error(error.toStdString());
+                    }
+
+                    py::list commandArguments;
+                    for (const QString& argument : command->arguments) {
+                        commandArguments.append(argument.toStdString());
+                    }
+                    py::dict environment;
+                    for (const QString& key : command->environment.keys()) {
+                        environment[py::str(key.toStdString())] =
+                            command->environment.value(key).toStdString();
+                    }
+                    py::dict result;
+                    result["program"]     = command->program.toStdString();
+                    result["arguments"]   = commandArguments;
+                    result["environment"] = environment;
+                    return result;
+                },
+                py::arg("program"), py::arg("arguments"), py::arg("cwd"));
+            module.attr("install")(resolver);
+        }
+        catch (const py::error_already_set& ex) {
+            // Plugins still load; Windows programs they start fail as before.
+            MOBase::log::error("python: failed to enable Windows programs: {}",
                                ex.what());
         }
     }

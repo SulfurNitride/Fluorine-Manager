@@ -848,6 +848,12 @@ ProtonLauncher& ProtonLauncher::setUseTerminal(bool useTerminal)
   return *this;
 }
 
+ProtonLauncher& ProtonLauncher::setProtonVerb(const QString& verb)
+{
+  m_protonVerb = verb;
+  return *this;
+}
+
 ProtonLauncher& ProtonLauncher::setSavesBindMount(const QString& source,
                                                    const QString& target)
 {
@@ -895,8 +901,22 @@ env::NativeProcess ProtonLauncher::launch() const
 
 bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
 {
-  if (m_binary.isEmpty() || m_protonPath.isEmpty()) {
+  const auto command = protonCommand();
+  if (!command) {
     return false;
+  }
+  return startWithEnv(command->program, command->arguments, command->workingDirectory,
+                      command->environment, process);
+}
+
+std::optional<ProtonLauncher::Command> ProtonLauncher::protonCommand() const
+{
+  if (!m_wrapperError.isEmpty()) {
+    MOBase::log::error("Invalid launch wrapper options: {}", m_wrapperError);
+    return std::nullopt;
+  }
+  if (m_binary.isEmpty() || m_protonPath.isEmpty()) {
+    return std::nullopt;
   }
 
   if (prefixUsesBundledFAudio(m_prefixPath)) {
@@ -942,12 +962,12 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     protonScript = QDir(m_protonPath).filePath("proton");
   }
 
-  // Use "waitforexitandrun" instead of "run": this tells Proton to wait for
-  // any existing wineserver to shut down first, then launch the game.  This is
-  // what umu-launcher uses and ensures the previous session is fully cleaned up
-  // before starting a new one.
+  // Launches use "waitforexitandrun" instead of "run": this tells Proton to
+  // wait for any existing wineserver to shut down first, then launch the game.
+  // This is what umu-launcher uses and ensures the previous session is fully
+  // cleaned up before starting a new one. Tools run beside the game pass "run".
   const QStringList protonArgs =
-      QStringList() << "waitforexitandrun" << m_binary << m_arguments;
+      QStringList() << m_protonVerb << m_binary << m_arguments;
   const QString targetAppId =
       m_steamAppId == 0 ? QString{} : QString::number(m_steamAppId);
   // The Steam app id tells the game (and Proton's steam.exe bridge) that it
@@ -1286,7 +1306,7 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     wrapInTerminal(program, arguments);
   }
 
-  return startWithEnv(program, arguments, m_workingDir, env, process);
+  return Command{program, arguments, m_workingDir, env};
 }
 
 bool ProtonLauncher::launchDirect(env::NativeProcess& process) const

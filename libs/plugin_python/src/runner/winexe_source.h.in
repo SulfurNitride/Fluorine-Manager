@@ -1,0 +1,6 @@
+#pragma once
+
+// Generated from fluorine_winexe.py by CMake; edit that file instead.
+namespace mo2::python {
+    inline constexpr const char* kWinExeModuleSource = R"PYSRC(@WINEXE_SOURCE@)PYSRC";
+}

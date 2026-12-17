@@ -481,10 +481,24 @@ OrganizerCore::OrganizerCore(Settings& settings)
           [this](auto const&... args) {
             m_PluginSettingChanged(args...);
           });
+
+  // Windows programs that Python plugins start themselves (QProcess,
+  // subprocess) run through this instance's Proton; see fluorine_winexe.py.
+  MOBase::setWindowsProgramResolver(
+      [this](const QString& program, const QStringList& arguments,
+             const QString& workingDirectory, QString* error) {
+        const auto* game = managedGame();
+        return spawn::windowsProgramCommand(
+            program, arguments, workingDirectory,
+            game != nullptr ? game->gameDirectory().absolutePath() : QString(), error);
+      },
+      this);
 }
 
 OrganizerCore::~OrganizerCore()
 {
+  MOBase::clearWindowsProgramResolver(this);
+
   try {
     saveCurrentProfileForShutdown();
   } catch (const std::exception& e) {

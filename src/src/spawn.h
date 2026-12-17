@@ -24,6 +24,10 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <QDir>
 #include <QFileInfo>
+#include <QStringList>
+#include <optional>
+
+#include <uibase/utility.h>
 
 #include <sys/types.h>
 #include <unistd.h>
@@ -79,6 +83,17 @@ bool checkBlacklist(QWidget* parent, const SpawnParameters& sp, Settings& settin
  * @brief spawn a binary, retaining its native completion state; empty on failure
  **/
 env::NativeProcess startBinary(QWidget* parent, const SpawnParameters& sp);
+
+/**
+ * @brief The command that runs a Windows program a plugin starts (a tool, not
+ * the game) through the instance's Proton, with its Linux path arguments in
+ * Wine form; nullopt with *error set when the instance has no usable prefix
+ * or Proton. Started by the caller; the VFS is not involved.
+ **/
+std::optional<MOBase::WindowsProgramCommand>
+windowsProgramCommand(const QString& program, const QStringList& arguments,
+                      const QString& workingDirectory, const QString& gameDirectory,
+                      QString* error);
 
 enum class FileExecutionTypes
 {

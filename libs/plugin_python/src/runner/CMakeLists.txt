@@ -12,6 +12,13 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 configure_file(casefold_source.h.in
 	${CMAKE_CURRENT_BINARY_DIR}/generated/casefold_source.h @ONLY)
 
+# The same for running Windows programs that plugins start (see fluorine_winexe.py).
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/fluorine_winexe.py WINEXE_SOURCE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+	${CMAKE_CURRENT_SOURCE_DIR}/fluorine_winexe.py)
+configure_file(winexe_source.h.in
+	${CMAKE_CURRENT_BINARY_DIR}/generated/winexe_source.h @ONLY)
+
 add_library(runner SHARED
 	error.h
 	pythonrunner.cpp

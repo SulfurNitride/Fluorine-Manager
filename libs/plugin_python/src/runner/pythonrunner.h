@@ -44,6 +44,12 @@ namespace mo2::python {
         virtual void
         enableCaseInsensitivePaths(std::function<QStringList()> roots) = 0;
 
+        // run the Windows programs plugins start with QProcess or subprocess
+        // through the application's resolver (MOBase::resolveWindowsProgram),
+        // i.e. through Proton; see fluorine_winexe.py
+        //
+        virtual void enableWindowsPrograms() = 0;
+
         // check if the runner has been initialized, i.e., initialize() has been
         // called and succeeded
         virtual bool isInitialized() const = 0;
