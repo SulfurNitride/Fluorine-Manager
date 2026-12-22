@@ -1,6 +1,8 @@
 #include "PluginGroupProxyModel.h"
+#include "MOPlugin/Settings.h"
 #include "PluginListDropInfo.h"
 #include "PluginListModel.h"
+#include "PluginSortFilterProxyModel.h"
 
 #include <QSortFilterProxyModel>
 
@@ -14,7 +16,7 @@ PluginGroupProxyModel::PluginGroupProxyModel(MOBase::IOrganizer* organizer,
 
 void PluginGroupProxyModel::setSourceModel(QAbstractItemModel* sourceModel)
 {
-  emit beginResetModel();
+  beginResetModel();
 
   if (const auto oldSource = this->sourceModel()) {
     disconnect(oldSource, nullptr, this, nullptr);
@@ -35,14 +37,28 @@ void PluginGroupProxyModel::setSourceModel(QAbstractItemModel* sourceModel)
             &PluginGroupProxyModel::onSourceDataChanged, Qt::UniqueConnection);
 
     buildGroups();
+  } else {
+    // Detached (grouping disabled): drop every mapping so no code path can
+    // resolve a proxy index against a source model that is no longer there.
+    m_TopLevel.clear();
+    m_SourceMap.clear();
+    m_ProxyItems.clear();
+    m_ItemMap.clear();
   }
 
-  emit endResetModel();
+  endResetModel();
 }
 
 bool PluginGroupProxyModel::hasChildren(const QModelIndex& parent) const
 {
+  if (!parent.isValid()) {
   return rowCount(parent) > 0;
+  }
+
+  if (parent.internalId() >= m_ProxyItems.size()) {
+    return false;
+  }
+  return m_ProxyItems.at(parent.internalId()).isGroup();
 }
 
 int PluginGroupProxyModel::rowCount(const QModelIndex& parent) const
@@ -50,6 +66,9 @@ int PluginGroupProxyModel::rowCount(const QModelIndex& parent) const
   if (!parent.isValid()) {
     return static_cast<int>(m_TopLevel.size());
   } else {
+    if (parent.internalId() >= m_ProxyItems.size()) {
+      return 0;
+    }
     const auto& item  = m_ProxyItems.at(parent.internalId());
     const auto& group = item.groupInfo;
     return group ? static_cast<int>(group->children.size()) : 0;
@@ -58,7 +77,8 @@ int PluginGroupProxyModel::rowCount(const QModelIndex& parent) const
 
 int PluginGroupProxyModel::columnCount([[maybe_unused]] const QModelIndex& parent) const
 {
-  return sourceModel()->columnCount();
+  const auto source = sourceModel();
+  return source ? source->columnCount() : 0;
 }
 
 QModelIndex PluginGroupProxyModel::index(int row, int column,
@@ -69,6 +89,9 @@ QModelIndex PluginGroupProxyModel::index(int row, int column,
   }
 
   if (parent.isValid()) {
+    if (parent.internalId() >= m_ProxyItems.size()) {
+      return QModelIndex();
+    }
     const auto& item = m_ProxyItems.at(parent.internalId());
     if (const auto& group = item.groupInfo) {
       if (row < group->children.size()) {
@@ -87,6 +110,9 @@ QModelIndex PluginGroupProxyModel::index(int row, int column,
 
 QModelIndex PluginGroupProxyModel::parent(const QModelIndex& index) const
 {
+  if (!index.isValid() || index.internalId() >= m_ProxyItems.size()) {
+    return QModelIndex();
+  }
   const auto& item    = m_ProxyItems.at(index.internalId());
   const auto parentId = item.parentId;
   if (parentId == NO_ID) {
@@ -103,6 +129,10 @@ QModelIndex PluginGroupProxyModel::mapFromSource(const QModelIndex& sourceIndex)
     return QModelIndex();
   }
 
+  if (sourceIndex.row() >= static_cast<int>(m_SourceMap.size())) {
+    return QModelIndex();
+  }
+
   const auto id    = m_SourceMap[sourceIndex.row()];
   const auto& item = m_ProxyItems.at(id);
   QModelIndex parentIndex;
@@ -115,23 +145,28 @@ QModelIndex PluginGroupProxyModel::mapFromSource(const QModelIndex& sourceIndex)
 
 QModelIndex PluginGroupProxyModel::mapToSource(const QModelIndex& proxyIndex) const
 {
-  if (!proxyIndex.isValid()) {
+  if (!proxyIndex.isValid() || proxyIndex.internalId() >= m_ProxyItems.size()) {
+    return QModelIndex();
+  }
+
+  const auto source = sourceModel();
+  if (!source) {
     return QModelIndex();
   }
 
   const auto& item = m_ProxyItems.at(proxyIndex.internalId());
-  return sourceModel()->index(item.sourceRow, proxyIndex.column());
+  return source->index(item.sourceRow, proxyIndex.column());
 }
 
 Qt::ItemFlags PluginGroupProxyModel::flags(const QModelIndex& index) const
 {
-  if (!index.isValid()) {
+  if (!index.isValid() || index.internalId() >= m_ProxyItems.size()) {
     return QAbstractProxyModel::flags(index);
   }
 
   const auto& item = m_ProxyItems.at(index.internalId());
   if (!item.isGroup()) {
-    if (item.isSourceItem()) {
+    if (item.isSourceItem() && sourceModel()) {
       return sourceModel()->flags(mapToSource(index)) | Qt::ItemNeverHasChildren;
     } else {
       return Qt::ItemNeverHasChildren;
@@ -177,12 +212,19 @@ static QVariant groupData(const QString& name, int column, int role)
 
 QVariant PluginGroupProxyModel::data(const QModelIndex& index, int role) const
 {
+  if (!index.isValid() || index.internalId() >= m_ProxyItems.size()) {
+    return QVariant();
+  }
   const auto& item = m_ProxyItems.at(index.internalId());
   if (item.isSourceItem()) {
     return sourceModel()->data(mapToSource(index), role);
   }
 
   if (const auto& group = item.groupInfo) {
+    if (role == Qt::BackgroundRole) {
+      const QColor color = groupColor(group->name);
+      return color.isValid() ? QVariant(color) : QVariant();
+    }
     return groupData(group->name, index.column(), role);
   }
 
@@ -192,6 +234,9 @@ QVariant PluginGroupProxyModel::data(const QModelIndex& index, int role) const
 bool PluginGroupProxyModel::setData(const QModelIndex& index, const QVariant& value,
                                     int role)
 {
+  if (!index.isValid() || index.internalId() >= m_ProxyItems.size()) {
+    return false;
+  }
   const auto& item = m_ProxyItems.at(index.internalId());
   if (item.isSourceItem()) {
     return sourceModel()->setData(mapToSource(index), value, role);
@@ -212,8 +257,50 @@ bool PluginGroupProxyModel::setData(const QModelIndex& index, const QVariant& va
   return false;
 }
 
+void PluginGroupProxyModel::setGroupColor(const QString& groupName, const QColor& color)
+{
+
+  m_GroupColors[groupName] = color;
+
+  const QVariant colorValue =
+      color.isValid() ? QVariant(color.name(QColor::HexArgb)) : QVariant();
+  Settings::instance()->set("group_color_" + groupName, colorValue);
+
+  for (int row = 0, count = rowCount(); row < count; ++row) {
+    const auto idx = index(row, 0);
+    if (idx.data(Qt::DisplayRole).toString() == groupName) {
+      emit dataChanged(idx, idx.siblingAtColumn(columnCount() - 1),
+                       {Qt::BackgroundRole});
+      break;
+    }
+  }
+}
+
+QColor PluginGroupProxyModel::groupColor(const QString& groupName) const
+{
+  auto it = m_GroupColors.constFind(groupName);
+  if (it == m_GroupColors.constEnd()) {
+    const QString color =
+        Settings::instance()->get("group_color_" + groupName, QVariant()).toString();
+    it = m_GroupColors.insert(groupName, color.isEmpty() ? QColor() : QColor(color));
+  }
+  return it.value();
+}
+
+void PluginGroupProxyModel::onGroupRenamed(const QString& oldName,
+                                           const QString& newName)
+{
+  if (const QColor color = groupColor(oldName); color.isValid()) {
+    setGroupColor(newName, color);
+    setGroupColor(oldName, QColor());
+  }
+}
+
 QModelIndex PluginGroupProxyModel::buddy(const QModelIndex& index) const
 {
+  if (!index.isValid() || index.internalId() >= m_ProxyItems.size()) {
+    return index;
+  }
   const auto& item = m_ProxyItems.at(index.internalId());
   if (item.isSourceItem()) {
     return mapFromSource(sourceModel()->buddy(mapToSource(index)));
@@ -225,7 +312,8 @@ QModelIndex PluginGroupProxyModel::buddy(const QModelIndex& index) const
 QVariant PluginGroupProxyModel::headerData(int section, Qt::Orientation orientation,
                                            int role) const
 {
-  return sourceModel()->headerData(section, orientation, role);
+  const auto source = sourceModel();
+  return source ? source->headerData(section, orientation, role) : QVariant();
 }
 
 int PluginGroupProxyModel::mapLowerBoundToSourceRow(std::size_t id) const
@@ -234,6 +322,9 @@ int PluginGroupProxyModel::mapLowerBoundToSourceRow(std::size_t id) const
   if (item.isSourceItem()) {
     return item.sourceRow;
   } else if (item.isGroup()) {
+    if (item.groupInfo->children.empty()) {
+      return -1;
+    }
     const auto child      = item.groupInfo->children.front();
     const auto& childItem = m_ProxyItems.at(child);
     return childItem.sourceRow;
@@ -267,15 +358,21 @@ QMimeData* PluginGroupProxyModel::mimeData(const QModelIndexList& indexes) const
   m_DraggingGroups.clear();
 
   QModelIndexList sourceIndexes;
+  boost::container::flat_set<int> seenSourceRows;
 
   for (const auto& idx : indexes) {
     const auto sourceIndex = mapToSource(idx);
     if (sourceIndex.isValid()) {
+      if (seenSourceRows.insert(sourceIndex.row()).second) {
       sourceIndexes.append(sourceIndex);
+      }
     } else {
       m_DraggingGroups.push_back(idx.internalId());
       for (int i = 0, count = rowCount(idx); i < count; ++i) {
-        sourceIndexes.append(mapToSource(index(i, 0, idx)));
+        const auto childSource = mapToSource(index(i, 0, idx));
+        if (childSource.isValid() && seenSourceRows.insert(childSource.row()).second) {
+          sourceIndexes.append(childSource);
+        }
       }
     }
   }
@@ -301,11 +398,11 @@ bool PluginGroupProxyModel::canDropMimeData(const QMimeData* data,
   const int sourceRow = idx.isValid() ? mapLowerBoundToSourceRow(idx.internalId()) : -1;
 
   bool canDrop = true;
-  if (isBelowDivider(idx.internalId())) {
+  if (idx.isValid() && isBelowDivider(idx.internalId())) {
     canDrop = canDrop && sourceModel()->canDropMimeData(data, action, sourceRow + 1, 0,
                                                         QModelIndex());
   }
-  if (isAboveDivider(idx.internalId())) {
+  if (idx.isValid() && isAboveDivider(idx.internalId())) {
     canDrop = canDrop && sourceModel()->canDropMimeData(data, action, sourceRow - 1, 0,
                                                         QModelIndex());
   }
@@ -398,10 +495,24 @@ void PluginGroupProxyModel::onSourceDataChanged(const QModelIndex& topLeft,
                                                 const QModelIndex& bottomRight,
                                                 const QList<int>& roles)
 {
-  const auto topLeftProxy     = mapFromSource(topLeft);
-  const auto bottomRightProxy = mapFromSource(bottomRight);
-
-  emit dataChanged(topLeftProxy, bottomRightProxy, roles);
+  // Neighbours in the source can be in different groups here, and a range must not
+  // cross groups.
+  QModelIndex first, last;
+  const auto flush = [&] {
+    if (first.isValid()) {
+      emit dataChanged(first, last.siblingAtColumn(bottomRight.column()), roles);
+    }
+  };
+  for (int row = topLeft.row(); row <= bottomRight.row(); ++row) {
+    const auto index = mapFromSource(topLeft.siblingAtRow(row));
+    if (!first.isValid() || index.parent() != last.parent() ||
+        index.row() != last.row() + 1) {
+      flush();
+      first = index;
+    }
+    last = index;
+  }
+  flush();
 
   if (!roles.isEmpty() && !roles.contains(PluginListModel::GroupingRole)) {
     return;
@@ -423,9 +534,12 @@ void PluginGroupProxyModel::onSourceLayoutChanged(
 
 void PluginGroupProxyModel::onSourceModelReset()
 {
-  emit layoutAboutToBeChanged();
+  beginResetModel();
+
+  m_ProxyItems.clear();
+  m_ItemMap.clear();
   buildGroups();
-  emit layoutChanged();
+  endResetModel();
 }
 
 void PluginGroupProxyModel::onSourceRowsInserted(const QModelIndex& parent)
@@ -455,9 +569,11 @@ void PluginGroupProxyModel::buildGroups()
   m_TopLevel.clear();
   m_SourceMap.clear();
 
-  const auto sortProxy = qobject_cast<const QSortFilterProxyModel*>(sourceModel());
+    const auto genericSortProxy =
+      qobject_cast<const QSortFilterProxyModel*>(sourceModel());
   const bool sorted =
-      sortProxy && sortProxy->sortColumn() == PluginListModel::COL_PRIORITY;
+      genericSortProxy &&
+      genericSortProxy->sortColumn() == PluginListModel::COL_PRIORITY;
 
   int primaryDivider   = -1;
   int masterDivider    = -1;
@@ -468,7 +584,7 @@ void PluginGroupProxyModel::buildGroups()
         idx.data(PluginListModel::InfoRole).value<const TESData::FileInfo*>();
 
     if (sorted && plugin) {
-      if (sortProxy->sortOrder() == Qt::AscendingOrder) {
+      if (genericSortProxy->sortOrder() == Qt::AscendingOrder) {
         if (blueprintDivider == -1 && plugin->isBlueprintFile()) {
           blueprintDivider = i;
         } else if (plugin->forceLoaded()) {
@@ -490,6 +606,43 @@ void PluginGroupProxyModel::buildGroups()
   }
 
   boost::container::flat_map<QString, int> groupRepeats;
+  const auto baseModel = findBaseModel<PluginListModel>(sourceModel());
+    const auto pluginSortProxy =
+      qobject_cast<const PluginSortFilterProxyModel*>(sourceModel());
+    const bool hideEmptyGroupsForFilter =
+      pluginSortProxy && pluginSortProxy->hasActiveFilter();
+  const QStringList knownGroups = baseModel ? baseModel->m_Plugins->knownGroups()
+                                            : QStringList();
+  boost::container::flat_set<QString> nonEmptyGroups;
+  for (int i = 0, count = sourceModel()->rowCount(); i < count; ++i) {
+    const auto idx = sourceModel()->index(i, 0);
+    const auto group = idx.data(PluginListModel::GroupingRole).toString();
+    if (!group.isEmpty()) {
+      nonEmptyGroups.insert(group);
+    }
+  }
+
+  auto appendTopLevelGroup = [&](const QString& group) {
+    const int row = static_cast<int>(m_TopLevel.size());
+    const auto id = createItem(group, row, -1, NO_ID, std::make_shared<Group>(group),
+                               groupRepeats[group]++);
+    m_TopLevel.push_back(id);
+    return id;
+  };
+
+  int nextKnownGroup = 0;
+  auto appendPendingEmptyGroups = [&](const QString& untilGroup) {
+    while (nextKnownGroup < knownGroups.size()) {
+      const auto& knownGroup = knownGroups.at(nextKnownGroup++);
+      if (knownGroup == untilGroup) {
+        break;
+      }
+
+      if (!nonEmptyGroups.contains(knownGroup) && !hideEmptyGroupsForFilter) {
+        appendTopLevelGroup(knownGroup);
+      }
+    }
+  };
 
   QString lastGroup;
   std::size_t groupId = NO_ID;
@@ -503,13 +656,11 @@ void PluginGroupProxyModel::buildGroups()
     if (sorted && group != lastGroup) {
       lastGroup = group;
 
-      if (group.isNull()) {
+      if (group.isEmpty()) {
         groupId = NO_ID;
       } else {
-        const int row = static_cast<int>(m_TopLevel.size());
-        groupId = createItem(group, row, -1, NO_ID, std::make_shared<Group>(group),
-                             groupRepeats[group]++);
-        m_TopLevel.push_back(groupId);
+        appendPendingEmptyGroups(group);
+        groupId = appendTopLevelGroup(group);
       }
     }
 
@@ -533,6 +684,16 @@ void PluginGroupProxyModel::buildGroups()
       const int row     = static_cast<int>(m_TopLevel.size());
       const auto id     = createItem(key, row, -1, NO_ID, nullptr, groupRepeats[key]++);
       m_TopLevel.push_back(id);
+    }
+  }
+
+  appendPendingEmptyGroups(QString());
+  if (!hideEmptyGroupsForFilter) {
+    while (nextKnownGroup < knownGroups.size()) {
+      const auto& knownGroup = knownGroups.at(nextKnownGroup++);
+      if (!nonEmptyGroups.contains(knownGroup)) {
+        appendTopLevelGroup(knownGroup);
+      }
     }
   }
 

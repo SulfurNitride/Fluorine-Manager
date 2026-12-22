@@ -679,6 +679,110 @@ void PluginList::toggleState(const QModelIndexList& indices)
   emit dataChanged(minRow, maxRow);
 }
 
+void PluginList::setPluginsEnabled(const QStringList& names, bool enabled)
+{
+  QStringList changed;
+  for (const auto& name : names) {
+    const auto iter = m_ESPsByName.find(name);
+    if (iter == m_ESPsByName.end()) {
+      log::warn("Plugin not found: {}", name);
+      continue;
+    }
+    auto& esp = m_ESPs[iter->second];
+    if (!esp.forceLoaded && !esp.forceEnabled && !esp.forceDisabled &&
+        esp.enabled != enabled) {
+      esp.enabled = enabled;
+      changed.append(esp.name);
+    }
+  }
+  if (changed.isEmpty()) {
+    return;
+  }
+
+  refreshLoadOrder();
+  emit writePluginsList();
+  testMasters();
+  emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+  pluginStatesChanged(changed, enabled ? IPluginList::STATE_ACTIVE
+                                       : IPluginList::STATE_INACTIVE);
+}
+
+void PluginList::setPluginOrder(const QStringList& names)
+{
+  std::map<QString, int> oldPriorities;
+  for (const auto& esp : m_ESPs) {
+    oldPriorities[esp.name] = esp.priority;
+  }
+
+  {
+    ChangeBracket<PluginList> layoutChange(this);
+    setLoadOrder(names);
+
+    // One move at a time would keep every step valid. Here the whole order is
+    // replaced, so put right what cannot stay that way, as refresh() does for an
+    // order read from a file.
+    fixPrimaryPlugins();
+    if (m_GamePlugin->enforcePluginRelationships()) {
+      fixPluginRelationships();
+    }
+    updateIndices();
+  }
+  refreshLoadOrder();
+
+  // Moving one plugin shifts others. Report only the former: the plugins outside
+  // the longest run that kept its relative order.
+  std::vector<int> previous(m_ESPs.size(), -1);
+  std::vector<int> tails;  // last position of the best run of each length
+  const auto oldPriority = [&](int priority) {
+    return oldPriorities[m_ESPs[m_ESPsByPriority[priority]].name];
+  };
+  for (int i = 0; std::cmp_less(i, m_ESPs.size()); ++i) {
+    const auto it = std::ranges::lower_bound(tails, oldPriority(i), {}, oldPriority);
+    previous[i]   = it == tails.begin() ? -1 : *std::prev(it);
+    if (it == tails.end()) {
+      tails.push_back(i);
+    } else {
+      *it = i;
+    }
+  }
+  std::vector<bool> kept(m_ESPs.size());
+  for (int i = tails.empty() ? -1 : tails.back(); i != -1; i = previous[i]) {
+    kept[i] = true;
+  }
+  if (tails.size() == m_ESPs.size()) {
+    return;
+  }
+
+  emit writePluginsList();
+  emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+  for (int i = 0; std::cmp_less(i, m_ESPs.size()); ++i) {
+    if (!kept[i]) {
+      m_PluginMoved(m_ESPs[m_ESPsByPriority[i]].name, oldPriority(i), i);
+    }
+  }
+}
+
+void PluginList::setPluginsLocked(const QStringList& names, bool locked)
+{
+  for (const auto& name : names) {
+    const auto iter = m_ESPsByName.find(name);
+    // disabled plugins have no load order index to pin them to
+    if (iter != m_ESPsByName.end() && (!locked || m_ESPs[iter->second].enabled)) {
+      lockESPIndex(iter->second, locked);
+    }
+  }
+  emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1));
+}
+
+QStringList PluginList::lockedPlugins() const
+{
+  QStringList result;
+  for (const auto& [name, loadOrder] : m_LockedOrder) {
+    result.append(name);
+  }
+  return result;
+}
+
 bool PluginList::isEnabled(const QString& name)
 {
   std::map<QString, int>::iterator iter = m_ESPsByName.find(name);

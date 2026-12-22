@@ -2,6 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <uibase/formatters.h>
+
+#include <QVariant>
+
 using MOBase::log::safeUrlForLog;
 
 TEST(LogRedaction, RemovesHttpCapabilities)
@@ -74,4 +78,11 @@ TEST(LogRedaction, InvalidAndUnsupportedInputFailsClosed)
   EXPECT_EQ(unsupported, QStringLiteral("<redacted URL>"));
   EXPECT_FALSE(malformed.contains(QStringLiteral("SECRET")));
   EXPECT_FALSE(unsupported.contains(QStringLiteral("SECRET")));
+}
+
+// Settings can hold @Invalid(), and changes to them are logged.
+TEST(LogFormatting, InvalidVariant)
+{
+  EXPECT_EQ(std::format("{}", QVariant()), "QVariant(type=invalid, value=)");
+  EXPECT_EQ(std::format("{}", QVariant(3)), "QVariant(type=int, value=3)");
 }

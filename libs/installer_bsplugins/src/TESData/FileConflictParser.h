@@ -17,8 +17,9 @@ class FileInfo;
 class FileConflictParser final
 {
 public:
+  // parseRecords: false reads only the header (masters, flags, author).
   FileConflictParser(PluginList* pluginList, FileInfo* plugin,
-                     MOBase::BethesdaPluginDisplay support);
+                     MOBase::BethesdaPluginDisplay support, bool parseRecords = true);
 
   bool Group(TESFile::GroupData group);
   void EndGroup();
@@ -36,6 +37,7 @@ private:
   PluginList* m_PluginList;
   FileInfo* m_Plugin;
   MOBase::BethesdaPluginDisplay m_Support;
+  bool m_ParseRecords;
 
   std::string m_PluginName;
   std::vector<std::string> m_Masters;

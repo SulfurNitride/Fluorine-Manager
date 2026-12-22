@@ -4377,10 +4377,28 @@ void MainWindow::on_sortButton_clicked()
       .run();
 }
 
+// Files that Bethesda Plugin Manager keeps next to the load order. They are part
+// of its backups, but most profiles do not have them.
+static QStringList pluginPanelFiles(const QString& profilePath)
+{
+  QStringList files;
+  for (const auto& name :
+       {"plugingroups.txt", "pluginnotes.txt", "pluginignoredrecords.txt"}) {
+    files.append(QDir(profilePath).filePath(name));
+  }
+  return files;
+}
+
 void MainWindow::on_saveButton_clicked()
 {
   m_OrganizerCore.savePluginList();
   QDateTime const now = QDateTime::currentDateTime();
+  for (const auto& file :
+       pluginPanelFiles(m_OrganizerCore.currentProfile()->absolutePath())) {
+    if (QFileInfo::exists(file)) {
+      createBackup(file, now);
+    }
+  }
   if (createBackup(m_OrganizerCore.currentProfile()->getPluginsFileName(), now) &&
       createBackup(m_OrganizerCore.currentProfile()->getLoadOrderFileName(), now) &&
       createBackup(m_OrganizerCore.currentProfile()->getLockedOrderFileName(), now)) {
@@ -4404,15 +4422,18 @@ QString MainWindow::queryRestore(const QString& filePath)
   QRegularExpression const exp3(
       QRegularExpression::anchoredPattern(pluginFileInfo.fileName() + "\\.(.*)"));
   // Each restore button gets a sibling trash button that deletes the backup
-  // companion files (Plugins.txt.<ts>, loadorder.txt.<ts>, lockedorder.txt.<ts>).
+  // companion files (Plugins.txt.<ts>, loadorder.txt.<ts>, lockedorder.txt.<ts>
+  // and those of the plugin panel).
   const QString loadOrderName =
       m_OrganizerCore.currentProfile()->getLoadOrderFileName();
   const QString lockedName =
       m_OrganizerCore.currentProfile()->getLockedOrderFileName();
-  auto deleteBackupSet = [filePath, loadOrderName, lockedName](
-                             const QString& suffix) -> bool {
+  const QStringList backupSet =
+      QStringList{filePath, loadOrderName, lockedName} +
+      pluginPanelFiles(m_OrganizerCore.currentProfile()->absolutePath());
+  auto deleteBackupSet = [backupSet](const QString& suffix) -> bool {
     bool ok = true;
-    for (const QString& base : {filePath, loadOrderName, lockedName}) {
+    for (const QString& base : backupSet) {
       const QString candidate = base + "." + suffix;
       if (QFile::exists(candidate) && !QFile::remove(candidate)) {
         MOBase::log::warn("failed to delete backup file '{}'",
@@ -4470,10 +4491,19 @@ void MainWindow::on_restoreButton_clicked()
   if (!choice.isEmpty()) {
     QString const loadOrderName = m_OrganizerCore.currentProfile()->getLoadOrderFileName();
     QString const lockedName    = m_OrganizerCore.currentProfile()->getLockedOrderFileName();
-    if (!shellCopy(QStringList{pluginName + "." + choice,
-                               loadOrderName + "." + choice,
-                               lockedName + "." + choice},
-                   QStringList{pluginName, loadOrderName, lockedName}, this)) {
+    QStringList files{pluginName, loadOrderName, lockedName};
+    // A backup from before these files existed says nothing about them.
+    for (const auto& file :
+         pluginPanelFiles(m_OrganizerCore.currentProfile()->absolutePath())) {
+      if (QFileInfo::exists(file + "." + choice)) {
+        files.append(file);
+      }
+    }
+    QStringList backups;
+    for (const auto& file : files) {
+      backups.append(file + "." + choice);
+    }
+    if (!shellCopy(backups, files, this)) {
 
       const auto e = errno;
 

@@ -7,6 +7,11 @@
 #include <QMenu>
 #include <QModelIndex>
 
+namespace TESData
+{
+class PluginList;
+}
+
 namespace BSPluginList
 {
 
@@ -20,7 +25,7 @@ class PluginListContextMenu final : public QMenu
 public:
   PluginListContextMenu(const QModelIndex& index, PluginListModel* model,
                         PluginListView* view, MOBase::IModList* modList,
-                        MOBase::IPluginList* pluginList);
+                        TESData::PluginList* pluginList);
 
 signals:
   void openModInformation(const QModelIndex& index);
@@ -32,13 +37,15 @@ private:
   void addSelectedGroupActions();
   void addSelectionActions();
   void addSendToMenu();
-  void addOriginActions(MOBase::IModList* modList, MOBase::IPluginList* pluginList);
+  void addOriginActions(MOBase::IModList* modList, TESData::PluginList* pluginList);
 
   void sendSelectedToGroup();
+  void showEslCapabilityReport();
 
   QModelIndex m_Index;
   PluginListModel* m_Model;
   PluginListView* m_View;
+  TESData::PluginList* m_TESPluginList = nullptr;
   QModelIndexList m_ViewSelected;
   QModelIndexList m_ModelSelected;
   bool m_FilesSelected  = false;

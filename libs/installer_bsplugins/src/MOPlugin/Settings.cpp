@@ -98,7 +98,60 @@ bool Settings::externalChangeWarning() const
 
 bool Settings::enableSortButton() const
 {
-  return Organizer->pluginSetting(BSPlugins::NAME, "enable_sort_button").value<bool>();
+  const auto v = Organizer->pluginSetting(BSPlugins::NAME, "enable_sort_button");
+  return !v.isValid() || v.value<bool>();
+}
+
+bool Settings::enablePluginGrouping() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "enable_plugin_grouping")
+      .value<bool>();
+}
+
+bool Settings::enableResetGroupsButton() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "enable_reset_groups_button")
+      .value<bool>();
+}
+
+bool Settings::enableCleanGroupsButton() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "enable_clean_groups_button")
+      .value<bool>();
+}
+
+bool Settings::enablePluginConflictManagement() const
+{
+  return Organizer
+      ->pluginSetting(BSPlugins::NAME, "enable_plugin_conflict_management")
+      .value<bool>();
+}
+
+bool Settings::enablePluginRedundantConflicts() const
+{
+  return enablePluginConflictManagement() &&
+         Organizer->pluginSetting(BSPlugins::NAME,
+                                  "enable_plugin_redundant_conflicts")
+             .value<bool>();
+}
+
+bool Settings::enableTypefaceIndicators() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "enable_typeface_indicators")
+      .value<bool>();
+}
+
+bool Settings::confirmMassOperations() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "confirm_mass_operations")
+      .value<bool>();
+}
+
+bool Settings::autoCleanGroupSeparatorsOnStartup() const
+{
+  return Organizer
+      ->pluginSetting(BSPlugins::NAME, "auto_clean_group_separators_on_startup")
+      .value<bool>();
 }
 
 bool Settings::lootShowDirty() const
@@ -114,6 +167,18 @@ bool Settings::lootShowMessages() const
 bool Settings::lootShowProblems() const
 {
   return Organizer->pluginSetting(BSPlugins::NAME, "loot_show_problems").value<bool>();
+}
+
+bool Settings::doubleClickOpensPluginInfo() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "double_click_opens_plugin_info")
+      .value<bool>();
+}
+
+bool Settings::enableCellConflictDetection() const
+{
+  return Organizer->pluginSetting(BSPlugins::NAME, "enable_cell_conflict_detection")
+      .value<bool>();
 }
 
 static QString stateSettingName(const QHeaderView* header)

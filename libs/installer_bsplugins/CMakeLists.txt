@@ -2,9 +2,15 @@
 # Branch: update-mob
 # Commit: d52d5d73a591c747962a3a235d4851deb421b009 (2026-04-07)
 #
-# Record-level conflict view for Bethesda plugins (ESP/ESM/ESL).
-# LOOT integration gutted for Fluorine port (sort button + masterlist import
-# + dirty tooltips). Keeps the big feature: form record conflict view.
+# Grouping, notes, locking and faster scanning come from
+# github.com/Alaxouche/modorganizer-bsplugins-extended, also GPLv3.
+#
+# Shows the plugin list with groups, notes and a record-level conflict view for
+# Bethesda plugins (ESP/ESM/ESL). Changes for Fluorine:
+#  - The built-in plugin list stays in charge of order, enabled plugins and
+#    locks, see TESData/PluginList.h. The panel never writes those files.
+#  - The panel sits inside the built-in Plugins tab instead of replacing it.
+#  - No LOOT integration of its own. The Sort button runs the built-in one.
 
 cmake_minimum_required(VERSION 3.22)
 

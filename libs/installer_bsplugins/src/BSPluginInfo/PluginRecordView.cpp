@@ -138,6 +138,7 @@ void PluginRecordView::onFileHeaderMoved(int logicalIndex, int oldVisualIndex,
   const int index  = m_PluginList->getIndex(file);
   const auto info  = m_PluginList->getPlugin(index);
   if (!info) {
+    m_MovingSection = false;
     return;
   }
 
@@ -194,10 +195,14 @@ void PluginRecordView::on_pickRecordView_customContextMenuRequested(const QPoint
   QAction* ignoreRecord;
   ignoreRecord = menu.addAction(tr("Ignore Record"), [&] {
     for (auto&& item : items) {
-      item->record->setIgnored(ignoreRecord->isChecked());
+      m_PluginList->setRecordIgnored(*item->record, ignoreRecord->isChecked());
 
       for (const auto handle : item->record->alternatives()) {
         const auto entry = m_PluginList->findEntryByHandle(handle);
+        if (!entry) {
+          continue;
+        }
+
         const auto info =
             m_PluginList->getPluginByName(QString::fromStdString(entry->name()));
         if (info) {

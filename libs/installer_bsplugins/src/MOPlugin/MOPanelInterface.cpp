@@ -2,18 +2,44 @@
 
 #include <log.h>
 
+#include <QAbstractProxyModel>
+#include <QMetaObject>
+#include <QTabWidget>
+
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <utility>
 
 using namespace Qt::Literals::StringLiterals;
+
+// The built-in list lives in the application, so its functions can only be
+// reached by name.
+template <typename... Args>
+static void call(QAbstractItemModel* model, const char* method, Args&&... args)
+{
+  if (!model || !QMetaObject::invokeMethod(model, method, Qt::DirectConnection,
+                                           std::forward<Args>(args)...)) {
+    MOBase::log::error("the plugin list has no function \"{}\"", method);
+  }
+}
 
 MOPanelInterface::MOPanelInterface(MOBase::IOrganizer* organizer,
                                    QMainWindow* mainWindow)
     : m_ModList{organizer->modList()}, m_PluginList{organizer->pluginList()},
       m_ModListView{mainWindow->findChild<QTreeView*>(u"modList"_s)},
-      m_PluginListView{mainWindow->findChild<QTreeView*>(u"espList"_s)}
+      m_PluginListView{mainWindow->findChild<QTreeView*>(u"espList"_s)},
+      m_SortButton{mainWindow->findChild<QAbstractButton*>(u"sortButton"_s)},
+      m_SaveButton{mainWindow->findChild<QAbstractButton*>(u"saveButton"_s)},
+      m_RestoreButton{mainWindow->findChild<QAbstractButton*>(u"restoreButton"_s)}
 {
+  if (m_PluginListView) {
+    m_PluginListModel = m_PluginListView->model();
+    while (const auto proxy = qobject_cast<QAbstractProxyModel*>(m_PluginListModel)) {
+      m_PluginListModel = proxy->sourceModel();
+    }
+  }
+
   if (m_ModListView) {
     QObject::connect(m_ModListView, &QTreeView::collapsed, this,
                      &MOPanelInterface::onModSeparatorCollapsed);
@@ -32,7 +58,7 @@ MOPanelInterface::~MOPanelInterface() noexcept
 
 void MOPanelInterface::assignWidget(QTabWidget* tabWidget, QWidget* panel)
 {
-  QObject::connect(tabWidget, &QTabWidget::currentChanged,
+  QObject::connect(tabWidget, &QTabWidget::currentChanged, this,
                    [this, tabWidget, panel](int index) {
                      QWidget* const currentWidget = tabWidget->widget(index);
                      if (currentWidget == panel) {
@@ -64,6 +90,10 @@ void MOPanelInterface::setSelectedFiles(const QList<QString>& selectedFiles)
 // FIXME: only works for files in the plugins panel
 void MOPanelInterface::displayOriginInformation(const QString& file)
 {
+  if (!m_PluginListView) {
+    return;
+  }
+
   const auto model = m_PluginListView->model();
   for (int row = 0, count = model->rowCount(); row < count; ++row) {
     const auto index = model->index(row, 0);
@@ -95,14 +125,62 @@ bool MOPanelInterface::onSelectedOriginsChanged(
   return connection.connected();
 }
 
-void MOPanelInterface::setPluginState(const QString& name, bool enable)
+void MOPanelInterface::setPluginsEnabled(const QStringList& names, bool enable)
 {
-  const auto model = m_PluginListView->model();
-  for (int i = 0, count = model->rowCount(); i < count; ++i) {
-    const auto index = model->index(i, 0);
-    if (index.data().toString().compare(name, Qt::CaseInsensitive) == 0) {
-      model->setData(index, enable ? Qt::Checked : Qt::Unchecked, Qt::CheckStateRole);
-    }
+  call(m_PluginListModel, "setPluginsEnabled", names, enable);
+}
+
+void MOPanelInterface::setPluginOrder(const QStringList& names)
+{
+  call(m_PluginListModel, "setPluginOrder", names);
+}
+
+void MOPanelInterface::setPluginsLocked(const QStringList& names, bool locked)
+{
+  call(m_PluginListModel, "setPluginsLocked", names, locked);
+}
+
+QStringList MOPanelInterface::lockedPlugins() const
+{
+  QStringList result;
+  call(m_PluginListModel, "lockedPlugins", qReturnArg(result));
+  return result;
+}
+
+void MOPanelInterface::onPluginListChanged(QObject* context,
+                                           const std::function<void()>& func)
+{
+  if (m_PluginListModel) {
+    connect(m_PluginListModel, &QAbstractItemModel::dataChanged, context, func);
+    connect(m_PluginListModel, &QAbstractItemModel::layoutChanged, context, func);
+    connect(m_PluginListModel, &QAbstractItemModel::modelReset, context, func);
+  }
+}
+
+bool MOPanelInterface::canSort() const
+{
+  // hidden by the main window if the game has no LOOT support
+  return m_SortButton && !m_SortButton->isHidden();
+}
+
+void MOPanelInterface::sortPlugins()
+{
+  if (canSort()) {
+    m_SortButton->click();
+  }
+}
+
+void MOPanelInterface::createBackup()
+{
+  if (m_SaveButton) {
+    m_SaveButton->click();
+  }
+}
+
+void MOPanelInterface::restoreBackup()
+{
+  if (m_RestoreButton) {
+    m_RestoreButton->click();
   }
 }
 

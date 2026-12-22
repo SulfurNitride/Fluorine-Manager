@@ -41,6 +41,10 @@ QList<QString> FlagIconDelegate::getIcons(const QModelIndex& index) const
     icons.append(":/bsplugins/feather");
   }
 
+  if (flags & FLAG_LIGHT_CAPABLE) {
+    icons.append(":/bsplugins/feather-capable");
+  }
+
   if (flags & FLAG_MEDIUM) {
     icons.append(":/MO/gui/run");
     if (flags & FLAG_LIGHT) {
@@ -52,8 +56,16 @@ QList<QString> FlagIconDelegate::getIcons(const QModelIndex& index) const
     icons.append(":/MO/gui/resources/go-down.png");
   }
 
+  if (flags & FLAG_OVERLAY) {
+    icons.append(":/MO/gui/instance_switch");
+  }
+
   if (flags & FLAG_CLEAN) {
     icons.append(":/MO/gui/edit_clear");
+  }
+
+  if (flags & FLAG_LOCKED) {
+    icons.append(":/MO/gui/locked");
   }
 
   return icons;

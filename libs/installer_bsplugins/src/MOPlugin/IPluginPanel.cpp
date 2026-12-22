@@ -1,7 +1,10 @@
 #include "IPluginPanel.h"
+
+#include <log.h>
 #include "MOPanelInterface.h"
 
 #include <QTabWidget>
+#include <QVBoxLayout>
 
 using namespace Qt::Literals::StringLiterals;
 
@@ -38,12 +41,15 @@ bool IPluginPanel::init(MOBase::IOrganizer* organizer)
 
   organizer->onUserInterfaceInitialized([this, organizer](QMainWindow* mainWindow) {
     if (!organizer->isPluginEnabled(this)) {
+      MOBase::log::debug("{}: not enabled", this->name());
       return;
     }
 
     const auto tabWidget = mainWindow->findChild<QTabWidget*>(u"tabWidget"_s);
 
     if (tabWidget == nullptr) {
+      MOBase::log::warn("{}: the main window has no tabs to add a panel to",
+                        this->name());
       return;
     }
 
@@ -74,7 +80,33 @@ bool IPluginPanel::init(MOBase::IOrganizer* organizer)
       tabWidget->insertTab(0, widget, label);
       tabWidget->setCurrentIndex(currentIndex);
     } break;
-    case Order::InPlaceOf:
+    case Order::InPlaceOf: {
+      // The workspace moves the page of a built-in tab around and the main
+      // window keeps using the widgets on it, so the page has to stay. Its
+      // content is hidden and the panel takes its place.
+      const auto page = tabWidget->findChild<QWidget*>(position.reference_);
+      if (page != nullptr && page->layout() != nullptr) {
+        const auto builtIn = new QWidget(page);
+        builtIn->setLayout(page->layout());
+        builtIn->hide();
+
+        const auto layout = new QVBoxLayout(page);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(builtIn);
+        // filters the mod list, so it is needed with either plugin list
+        if (const auto reviews =
+                builtIn->findChild<QWidget*>(u"fomodReviewsButton"_s)) {
+          builtIn->layout()->removeWidget(reviews);
+          layout->addWidget(reviews);
+        }
+        layout->addWidget(widget);
+        intfc->assignWidget(tabWidget, page);
+        return;
+      }
+      MOBase::log::warn("{}: '{}' not found, adding a tab instead", this->name(),
+                        position.reference_);
+    }
+      [[fallthrough]];
     case Order::After: {
       const auto refTab = !position.reference_.isNull()
                               ? tabWidget->findChild<QWidget*>(position.reference_)
@@ -83,9 +115,6 @@ bool IPluginPanel::init(MOBase::IOrganizer* organizer)
       if (refTab != nullptr) {
         if (const int index = tabWidget->indexOf(refTab); index != -1) {
           tabWidget->insertTab(index + 1, widget, label);
-          if (position.order_ == Order::InPlaceOf) {
-            tabWidget->removeTab(index);
-          }
         }
         break;
       }

@@ -1,10 +1,8 @@
 #include "PluginsWidget.h"
 
 #include "BSPluginInfo/PluginInfoDialog.h"
-#include "GUI/MessageDialog.h"
-#include "GUI/SelectionDialog.h"
+#include "GUI/ListDialog.h"
 #include "MOPlugin/Settings.h"
-#include "MOTools/Loot.h"
 #include "PluginListContextMenu.h"
 #include "PluginSortFilterProxyModel.h"
 #include "ui_pluginswidget.h"
@@ -12,13 +10,20 @@
 #include <game_features/gameplugins.h>
 #include <game_features/igamefeatures.h>
 
-#include <boost/range/adaptor/reversed.hpp>
-
 #include <QApplication>
-#include <QCryptographicHash>
+#include <QInputDialog>
 #include <QMenu>
 #include <QMessageBox>
-#include <QStandardPaths>
+#include <QMouseEvent>
+#include <QPointer>
+#include <QScrollBar>
+#include <QShortcut>
+#include <QTimer>
+#include <QToolTip>
+
+#include <algorithm>
+#include <iterator>
+#include <utility>
 
 using namespace Qt::Literals::StringLiterals;
 
@@ -32,24 +37,43 @@ PluginsWidget::PluginsWidget(MOBase::IOrganizer* organizer,
 {
   ui->setupUi(this);
 
-  m_PluginList      = new TESData::PluginList(organizer);
+  m_PluginList      = new TESData::PluginList(organizer, panelInterface);
   m_PluginListModel = new PluginListModel(m_PluginList);
   m_SortProxy       = new PluginSortFilterProxyModel();
   m_SortProxy->setSourceModel(m_PluginListModel);
   m_GroupProxy = new PluginGroupProxyModel(organizer);
   m_GroupProxy->setSourceModel(m_SortProxy);
-  ui->pluginList->setModel(m_GroupProxy);
+  ui->pluginList->setModel(m_SortProxy);
   ui->pluginList->setup();
   ui->pluginList->sortByColumn(PluginListModel::COL_PRIORITY, Qt::AscendingOrder);
-  ui->pluginList->expandAll();
   optionsMenu = listOptionsMenu();
   ui->listOptionsBtn->setMenu(optionsMenu);
 
-  // LOOT integration stripped for Fluorine port — sort button is useless.
-  ui->sortButton->setVisible(false);
+  updateSortButton();
+  updateGroupActionVisibility();
+
+  const auto addShortcut = [this](const QKeySequence& keys, QWidget* parent,
+                                  void (PluginsWidget::*slot)()) {
+    auto* const shortcut = new QShortcut(keys, parent);
+    shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(shortcut, &QShortcut::activated, this, slot);
+  };
+  addShortcut(QKeySequence(tr("Ctrl+Shift+S")), this,
+              &PluginsWidget::on_sortButton_clicked);
+  addShortcut(QKeySequence(tr("Ctrl+Shift+G")), this,
+              &PluginsWidget::cleanGroups);
+  addShortcut(QKeySequence(tr("Ctrl+Alt+G")), this,
+              &PluginsWidget::resetGroups);
+  addShortcut(QKeySequence(tr("Ctrl+Shift+M")), this,
+              &PluginsWidget::mergeSelectedGroup);
+  addShortcut(QKeySequence(Qt::Key_F2), this, &PluginsWidget::renameSelectedGroup);
+  addShortcut(QKeySequence(QKeySequence::Delete), ui->pluginList,
+              &PluginsWidget::removeSelectedGroup);
 
   // monitor main window for close event
   topLevelWidget()->installEventFilter(this);
+  ui->activePluginsCounter->installEventFilter(this);
+  ui->activePluginsCounter->setCursor(Qt::PointingHandCursor);
 
   restoreState();
 
@@ -66,43 +90,96 @@ PluginsWidget::PluginsWidget(MOBase::IOrganizer* organizer,
   connect(m_PluginListModel, &PluginListModel::pluginStatesChanged, this,
           &PluginsWidget::updatePluginCount);
 
-  connect(m_GroupProxy, &QAbstractItemModel::modelReset, [this]() {
-    ui->pluginList->scrollToTop();
-  });
+  connect(m_PluginListModel, &PluginListModel::groupRenamed, m_GroupProxy,
+          &PluginGroupProxyModel::onGroupRenamed);
+
+  // Coalesces bursts of edits. Flushed when the window closes, before backups
+  // and before the next refresh.
+  m_WriteTimer = new QTimer(this);
+  m_WriteTimer->setSingleShot(true);
+  m_WriteTimer->setInterval(500);
+  connect(m_WriteTimer, &QTimer::timeout, m_PluginList,
+          &TESData::PluginList::savePanelData);
+  connect(m_PluginList, &TESData::PluginList::panelDataChanged, m_WriteTimer,
+          qOverload<>(&QTimer::start));
+
+  // The context object matters: without it the connection outlives this
+  // widget and the lambda dereferences a freed ui during panel teardown.
+  //
+  // The restore itself MUST be deferred: this reset fires synchronously in
+  // the middle of applyGroupingSetting() (before the view has switched
+  // models) and in the middle of source-model reset cascades. Walking the
+  // proxy chain at that point reads half-updated mappings and crashed MO2
+  // when toggling the grouping setting.
+  const auto restoreView = [this]() {
+    QTimer::singleShot(0, this, [this]() {
+      if (Settings::instance()->enablePluginGrouping() &&
+          ui->pluginList->model() == m_GroupProxy) {
+        m_RestoringExpandState = true;
+        Settings::instance()->restoreTreeExpandState(ui->pluginList);
+        m_RestoringExpandState = false;
+      }
+
+      restoreScrollPosition();
+    });
+  };
+  connect(m_GroupProxy, &QAbstractItemModel::modelReset, this, restoreView);
+  connect(m_PluginListModel, &QAbstractItemModel::modelReset, this, restoreView);
+
+  m_ExpandStateTimer = new QTimer(this);
+  m_ExpandStateTimer->setSingleShot(true);
+  m_ExpandStateTimer->setInterval(200);
+  connect(m_ExpandStateTimer, &QTimer::timeout, this,
+          &PluginsWidget::saveExpandState);
 
   connect(ui->pluginList, &QTreeView::collapsed, this,
           &PluginsWidget::onGroupCollapsed);
   connect(ui->pluginList, &QTreeView::expanded, this, &PluginsWidget::onGroupExpanded);
-  connect(ui->pluginList->selectionModel(), &QItemSelectionModel::selectionChanged,
-          this, &PluginsWidget::onSelectionChanged);
 
   panelInterface->onPanelActivated(
       std::bind_front(&PluginsWidget::onPanelActivated, this));
   panelInterface->onSelectedOriginsChanged(
       std::bind_front(&PluginsWidget::onSelectedOriginsChanged, this));
 
-  organizer->onAboutToRun(std::bind_front(&PluginsWidget::onAboutToRun, this));
-  organizer->onFinishedRun(std::bind_front(&PluginsWidget::onFinishedRun, this));
-
-  organizer->modList()->onModStateChanged(
-      std::bind_front(&PluginsWidget::onModStateChanged, this));
-
+  // The organizer keeps these callbacks for as long as it exists, which can be
+  // longer than this widget.
+  const QPointer<PluginsWidget> self{this};
+  organizer->onAboutToRun([self](const QString&) {
+    if (self) {
+      self->onAboutToRun();
+    }
+    return true;
+  });
+  organizer->onFinishedRun([self](const QString& binary, unsigned int) {
+    if (self) {
+      self->onFinishedRun(binary);
+    }
+  });
   Settings::instance()->onSettingChanged(
-      std::bind_front(&PluginsWidget::onSettingChanged, this));
+      [self](const QString& key, const QVariant&, const QVariant&) {
+        if (self) {
+          self->onSettingChanged(key);
+        }
+      });
 
-  synchronizePluginLists(organizer);
+  followPluginList();
   updatePluginCount();
 }
 
 PluginsWidget::~PluginsWidget() noexcept
 {
-  delete ui;
-  delete optionsMenu;
-
-  delete m_PluginList;
-  delete m_PluginListModel;
-  delete m_SortProxy;
+  // Tear the model chain down top-first and before the ui: destroying a source
+  // model resets its proxies, and those resets must not reach a deleted view
+  // or the ui struct. The view survives (child widget) and handles model
+  // destruction on its own, so its connections have to stay.
+  m_PluginList->savePanelData();
   delete m_GroupProxy;
+  delete m_SortProxy;
+  delete m_PluginListModel;
+  delete m_PluginList;
+
+  delete optionsMenu;
+  delete ui;
 }
 
 void PluginsWidget::updatePluginCount()
@@ -118,6 +195,7 @@ void PluginsWidget::updatePluginCount()
   int regularCount            = 0;
   int overlayCount            = 0;
   int activeVisibleCount      = 0;
+  int conflictCount           = 0;
 
   const auto gameFeatures = m_Organizer->gameFeatures();
   const auto tesSupport =
@@ -126,6 +204,8 @@ void PluginsWidget::updatePluginCount()
   const auto managedGame = m_Organizer->managedGame();
   const auto display     = MOBase::BethesdaPluginDisplay::forGame(
       tesSupport.get(), managedGame ? managedGame->gameShortName() : QString());
+  const bool conflictManagementEnabled =
+      Settings::instance()->enablePluginConflictManagement();
 
   for (int i = 0, count = m_PluginListModel->rowCount(); i < count; ++i) {
     const auto index = m_PluginListModel->index(i, 0);
@@ -137,6 +217,9 @@ void PluginsWidget::updatePluginCount()
 
     const bool active  = info->enabled() || info->isAlwaysEnabled();
     const bool visible = m_SortProxy->filterAcceptsRow(index.row(), index.parent());
+    if (conflictManagementEnabled &&
+        info->conflictState() != TESData::FileInfo::CONFLICT_NONE)
+      ++conflictCount;
     if (info->isOverlayFile()) {
       ++overlayCount;
       activeOverlayCount += active ? 1 : 0;
@@ -190,6 +273,10 @@ void PluginsWidget::updatePluginCount()
     toolTip += row.arg(tr("ESLs")).arg(activeLightMasterCount).arg(lightMasterCount);
   if (display.overlay)
     toolTip += row.arg(tr("Overlays")).arg(activeOverlayCount).arg(overlayCount);
+  if (conflictCount > 0)
+    toolTip +=
+        uR"(<tr><td>%1:</td><td align=right colspan=2>%2</td></tr>)"_s.arg(
+            tr("Conflicting plugins"), QString::number(conflictCount));
   toolTip += uR"(</table>)"_s;
 
   ui->activePluginsCounter->setToolTip(toolTip);
@@ -211,9 +298,21 @@ void PluginsWidget::on_espFilterEdit_textChanged(const QString& filter)
 
 bool PluginsWidget::eventFilter(QObject* watched, QEvent* event)
 {
+  if (watched == ui->activePluginsCounter &&
+      event->type() == QEvent::MouseButtonRelease) {
+    auto* const mouseEvent = static_cast<QMouseEvent*>(event);
+    if (mouseEvent->button() == Qt::LeftButton) {
+      QToolTip::showText(ui->activePluginsCounter->mapToGlobal(
+                             mouseEvent->position().toPoint()),
+                         ui->activePluginsCounter->toolTip(),
+                         ui->activePluginsCounter);
+      return true;
+    }
+  }
+
   if (event->type() == QEvent::Close) {
     saveState();
-    m_PluginList->writePluginLists();
+    m_PluginList->savePanelData();
   }
 
   return QWidget::eventFilter(watched, event);
@@ -233,6 +332,12 @@ void PluginsWidget::changeEvent(QEvent* event)
 
 void PluginsWidget::onGroupCollapsed(const QModelIndex& index)
 {
+  // Saving while restoreTreeExpandState() is expanding rows would overwrite
+  // the persisted list with a partially-restored one.
+  if (!m_RestoringExpandState && Settings::instance()->enablePluginGrouping()) {
+    m_ExpandStateTimer->start();
+  }
+
   if (ui->pluginList->selectionModel()->isSelected(index)) {
     onSelectionChanged();
   }
@@ -240,6 +345,10 @@ void PluginsWidget::onGroupCollapsed(const QModelIndex& index)
 
 void PluginsWidget::onGroupExpanded(const QModelIndex& index)
 {
+  if (!m_RestoringExpandState && Settings::instance()->enablePluginGrouping()) {
+    m_ExpandStateTimer->start();
+  }
+
   if (ui->pluginList->selectionModel()->isSelected(index)) {
     onSelectionChanged();
   }
@@ -275,7 +384,9 @@ void PluginsWidget::onSelectionChanged()
 
 void PluginsWidget::onPanelActivated()
 {
-  m_PluginListModel->refresh();
+  // Some functions of MOBase::IPluginList change the list without notifying
+  // anyone, so catch up when the user comes to look at it.
+  m_SyncTimer->start();
 }
 
 void PluginsWidget::onSelectedOriginsChanged(const QList<QString>& origins)
@@ -294,64 +405,54 @@ void PluginsWidget::toggleHideForceEnabled()
 
 void PluginsWidget::toggleIgnoreMasterConflicts()
 {
+  if (!Settings::instance()->enablePluginConflictManagement()) {
+    return;
+  }
+
   const bool doIgnore = toggleIgnoreMasters->isChecked();
   Settings::instance()->set("ignore_master_conflicts", doIgnore);
 
   m_PluginListModel->invalidateConflicts();
 }
 
-constexpr auto PATTERN_BACKUP_GLOB  = R"/(.????_??_??_??_??_??)/";
-constexpr auto PATTERN_BACKUP_REGEX = R"/(\.(\d\d\d\d_\d\d_\d\d_\d\d_\d\d_\d\d))/";
-constexpr auto PATTERN_BACKUP_DATE  = R"/(yyyy_MM_dd_hh_mm_ss)/";
-
-static QString queryRestore(const QString& filePath, QWidget* parent = nullptr)
-{
-  QFileInfo pluginFileInfo(filePath);
-  QString pattern     = pluginFileInfo.fileName() + ".*";
-  QFileInfoList files = pluginFileInfo.absoluteDir().entryInfoList(
-      QStringList(pattern), QDir::Files, QDir::Name);
-
-  GUI::SelectionDialog dialog(QObject::tr("Choose backup to restore"), parent);
-  QRegularExpression exp(QRegularExpression::anchoredPattern(pluginFileInfo.fileName() +
-                                                             PATTERN_BACKUP_REGEX));
-  QRegularExpression exp2(
-      QRegularExpression::anchoredPattern(pluginFileInfo.fileName() + "\\.(.*)"));
-  for (const QFileInfo& info : boost::adaptors::reverse(files)) {
-    auto match  = exp.match(info.fileName());
-    auto match2 = exp2.match(info.fileName());
-    if (match.hasMatch()) {
-      QDateTime time = QDateTime::fromString(match.captured(1), PATTERN_BACKUP_DATE);
-      dialog.addChoice(time.toString(), "", match.captured(1));
-    } else if (match2.hasMatch()) {
-      dialog.addChoice(match2.captured(1), "", match2.captured(1));
-    }
-  }
-
-  if (dialog.numChoices() == 0) {
-    QMessageBox::information(parent, QObject::tr("No Backups"),
-                             QObject::tr("There are no backups to restore"));
-    return QString();
-  }
-
-  if (dialog.exec() == QDialog::Accepted) {
-    return dialog.getChoiceData().toString();
-  } else {
-    return QString();
-  }
-}
-
 void PluginsWidget::displayPluginInformation(const QModelIndex& index)
 {
-  const int id        = index.data(PluginListModel::IndexRole).toInt();
-  const auto fileName = m_PluginList->getPlugin(id)->name();
-  const auto parent   = topLevelWidget();
-  BSPluginInfo::PluginInfoDialog dialog{m_Organizer, m_PluginList, fileName, parent};
-  dialog.exec();
+  const int id     = index.data(PluginListModel::IndexRole).toInt();
+  const auto* info = m_PluginList->getPlugin(id);
+  if (!info) {
+    return;
+  }
+  const auto fileName = info->name();
+
+  // Records are scanned up-front only when conflict management is enabled.
+  // Otherwise parse this plugin on demand so the dialog can show its records.
+  if (!info->recordsParsed()) {
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    m_PluginList->parsePluginRecords(id);
+    QApplication::restoreOverrideCursor();
+  }
+
+  {
+    BSPluginInfo::PluginInfoDialog dialog{m_Organizer, m_PluginList, fileName,
+                                          topLevelWidget()};
+    m_PluginInfoOpen = true;
+    dialog.exec();
+    m_PluginInfoOpen = false;
+  }
 
   const bool ignoreMasters =
       Settings::instance()->get<bool>("ignore_master_conflicts", false);
   toggleIgnoreMasters->setChecked(ignoreMasters);
   m_PluginListModel->invalidateConflicts();
+
+  if (m_RefreshDeferred) {
+    m_RefreshDeferred = false;
+    refreshPluginList();
+  } else {
+    // Plugins can be moved in the dialog.
+    syncPluginList();
+    m_PluginListModel->notifyEdited();
+  }
 }
 
 void PluginsWidget::on_pluginList_customContextMenuRequested(const QPoint& pos)
@@ -362,8 +463,11 @@ void PluginsWidget::on_pluginList_customContextMenuRequested(const QPoint& pos)
   connect(&menu, &PluginListContextMenu::openModInformation,
           [this](const QModelIndex& index) {
             const int id        = index.data(PluginListModel::IndexRole).toInt();
-            const auto fileName = m_PluginList->getPlugin(id)->name();
-            m_PanelInterface->displayOriginInformation(fileName);
+            const auto* info    = m_PluginList->getPlugin(id);
+            if (!info) {
+              return;
+            }
+            m_PanelInterface->displayOriginInformation(info->name());
           });
 
   connect(&menu, &PluginListContextMenu::openPluginInformation, this,
@@ -375,6 +479,13 @@ void PluginsWidget::on_pluginList_customContextMenuRequested(const QPoint& pos)
 
 void PluginsWidget::on_pluginList_doubleClicked(const QModelIndex& index)
 {
+  const int column = index.column();
+
+  if (column == PluginListModel::COL_NOTES) {
+    ui->pluginList->edit(index);
+    return;
+  }
+
   bool ok;
   const int id = index.data(PluginListModel::IndexRole).toInt(&ok);
   if (ok) {
@@ -386,8 +497,15 @@ void PluginsWidget::on_pluginList_doubleClicked(const QModelIndex& index)
       if (modInfo) {
         MOBase::shell::Explore(modInfo->absolutePath());
       }
-    } else {
+    } else if (Settings::instance()->doubleClickOpensPluginInfo()) {
+
       displayPluginInformation(index);
+    } else {
+
+      const auto plugin = m_PluginList->getPlugin(id);
+      if (plugin) {
+        m_PanelInterface->displayOriginInformation(plugin->name());
+      }
     }
   } else if (ui->pluginList->model()->hasChildren(index)) {
     ui->pluginList->setExpanded(index, !ui->pluginList->isExpanded(index));
@@ -409,90 +527,48 @@ void PluginsWidget::on_pluginList_openOriginExplorer(const QModelIndex& index)
 
 void PluginsWidget::on_sortButton_clicked()
 {
-  // LOOT integration stripped for Fluorine port.
-  QMessageBox::information(
-      topLevelWidget(), tr("Sorting plugins"),
-      tr("LOOT integration is not available in this build."));
+  if (ui->sortButton->isVisible()) {
+    m_PanelInterface->sortPlugins();
+  }
 }
 
-static bool tryRestore(const QString& filePath, const QString& identifier,
-                       bool required, QWidget* parent = nullptr)
+void PluginsWidget::resetGroups()
 {
-  const auto backupName = filePath + "." + identifier;
-  if (required || QFileInfo::exists(backupName)) {
-    return MOBase::shellCopy(backupName, filePath, true, parent);
-  } else {
-    return !QFileInfo::exists(filePath) || MOBase::shellDeleteQuiet(filePath, parent);
+  if (!Settings::instance()->enablePluginGrouping() ||
+      !Settings::instance()->enableResetGroupsButton()) {
+    return;
   }
+
+  if (!confirmMassOperation(
+          tr("Reset all groups and separators? Plugin load order will stay unchanged."))) {
+    return;
+  }
+
+  m_PluginListModel->resetGroupsStructure();
+}
+
+void PluginsWidget::cleanGroups()
+{
+  if (!Settings::instance()->enablePluginGrouping() ||
+      !Settings::instance()->enableCleanGroupsButton()) {
+    return;
+  }
+
+  m_PluginListModel->cleanEmptyGroups();
 }
 
 void PluginsWidget::on_restoreButton_clicked()
 {
-  const auto app         = this->topLevelWidget();
-  const auto profilePath = QDir(m_Organizer->profilePath());
-  const auto pluginsName = QDir::cleanPath(profilePath.absoluteFilePath("plugins.txt"));
-
-  QString choice = queryRestore(pluginsName, app);
-  if (!choice.isEmpty()) {
-    const auto groupsName =
-        QDir::cleanPath(profilePath.absoluteFilePath("plugingroups.txt"));
-    const auto loadOrderName =
-        QDir::cleanPath(profilePath.absoluteFilePath("loadorder.txt"));
-
-    if (!tryRestore(pluginsName, choice, true, app) ||
-        !tryRestore(loadOrderName, choice, true, app) ||
-        !tryRestore(groupsName, choice, false, app)) {
-      const auto e = ::GetLastError();
-
-      QMessageBox::critical(
-          this, tr("Restore failed"),
-          tr("Failed to restore the backup. Errorcode: %1")
-              .arg(QString::fromStdWString(MOBase::formatSystemMessage(e))));
-    }
-    m_PluginListModel->invalidate();
-  }
-}
-
-static bool createBackup(const QString& filePath, const QString& identifier,
-                         QWidget* parent = nullptr)
-{
-  QString outPath = filePath + "." + identifier;
-  if (MOBase::shellCopy(QStringList(filePath), QStringList(outPath), parent)) {
-    QFileInfo fileInfo(filePath);
-    MOBase::removeOldFiles(fileInfo.absolutePath(),
-                           fileInfo.fileName() + PATTERN_BACKUP_GLOB, 10, QDir::Name);
-    return true;
-  } else {
-    return false;
-  }
-}
-
-static bool createBackup(const QString& filePath, const QDateTime& time,
-                         QWidget* parent = nullptr)
-{
-  return createBackup(filePath, time.toString(PATTERN_BACKUP_DATE), parent);
+  // Groups and notes are restored along with the load order, and read again when
+  // the plugin list is refreshed for it.
+  m_PluginList->savePanelData();
+  m_PanelInterface->restoreBackup();
 }
 
 void PluginsWidget::on_saveButton_clicked()
 {
-  m_PluginList->writePluginLists();
-
-  const auto app         = this->topLevelWidget();
-  const auto profilePath = QDir(m_Organizer->profilePath());
-  const auto pluginsName = QDir::cleanPath(profilePath.absoluteFilePath("plugins.txt"));
-  const auto groupsName =
-      QDir::cleanPath(profilePath.absoluteFilePath("plugingroups.txt"));
-  const auto loadOrderName =
-      QDir::cleanPath(profilePath.absoluteFilePath("loadorder.txt"));
-  const auto lockedOrderName =
-      QDir::cleanPath(profilePath.absoluteFilePath("lockedorder.txt"));
-
-  const QDateTime now = QDateTime::currentDateTime();
-
-  if (createBackup(pluginsName, now, app) && createBackup(loadOrderName, now, app) &&
-      createBackup(groupsName, now, app) && createBackup(lockedOrderName, now, app)) {
-    GUI::MessageDialog::showMessage(tr("Backup of load order created"), app);
-  }
+  m_PluginList->savePanelData();
+  m_PanelInterface->createBackup();
 }
 
 QMenu* PluginsWidget::listOptionsMenu()
@@ -520,19 +596,28 @@ QMenu* PluginsWidget::listOptionsMenu()
   menu->addSeparator();
 
   menu->addAction(tr("Enable all"), [this]() {
-    if (QMessageBox::question(topLevelWidget(), tr("Confirm"),
-                              tr("Really enable all plugins?"),
-                              QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+    if (confirmMassOperation(tr("Really enable all plugins?"))) {
       m_PluginListModel->setEnabledAll(true);
     }
   });
   menu->addAction(tr("Disable all"), [this]() {
-    if (QMessageBox::question(topLevelWidget(), tr("Confirm"),
-                              tr("Really disable all plugins?"),
-                              QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes) {
+    if (confirmMassOperation(tr("Really disable all plugins?"))) {
       m_PluginListModel->setEnabledAll(false);
     }
   });
+
+  menu->addSeparator();
+  resetGroupsAction = menu->addAction(tr("Reset Group Structure"), [this]() {
+    if (confirmMassOperation(tr(
+            "Reset all groups and separators? Plugin load order will stay unchanged."))) {
+      m_PluginListModel->resetGroupsStructure();
+    }
+  });
+  cleanGroupsAction = menu->addAction(tr("Clean Groups"), [this]() {
+    m_PluginListModel->cleanEmptyGroups();
+  });
+
+  updateGroupActionVisibility();
 
   return menu;
 }
@@ -540,18 +625,29 @@ QMenu* PluginsWidget::listOptionsMenu()
 void PluginsWidget::saveState()
 {
   auto* const settings = Settings::instance();
+  saveScrollPosition();
   settings->saveState(ui->pluginList->header());
-  // Fluorine port: saveTreeExpandState recurses the model, which on window
-  // close is being torn down by the time the close event fires → SIGSEGV
-  // inside the visitRows traversal. Column widths above still save fine.
-  // Tree expansion state is a minor UX loss; not worth the crash.
+  // Expanding and collapsing already save the state. Only write it here if that
+  // is still pending.
+  if (m_ExpandStateTimer && m_ExpandStateTimer->isActive()) {
+    m_ExpandStateTimer->stop();
+    saveExpandState();
+  }
+}
+
+void PluginsWidget::saveExpandState()
+{
+  if (!m_RestoringExpandState && Settings::instance()->enablePluginGrouping() &&
+      ui->pluginList->model() == m_GroupProxy) {
+    Settings::instance()->saveTreeExpandState(ui->pluginList);
+  }
 }
 
 void PluginsWidget::restoreState()
 {
   const auto* const settings = Settings::instance();
   settings->restoreState(ui->pluginList->header());
-  settings->restoreTreeExpandState(ui->pluginList);
+  applyGroupingSetting();
 
   const bool doHide = settings->get<bool>("hide_force_enabled", false);
   toggleForceEnabled->setChecked(doHide);
@@ -560,282 +656,397 @@ void PluginsWidget::restoreState()
   const bool doIgnore = settings->get<bool>("ignore_master_conflicts", false);
   toggleIgnoreMasters->setChecked(doIgnore);
   toggleIgnoreMasterConflicts();
+
+  applyConflictManagementSetting();
+
+  QTimer::singleShot(0, this, [this]() { restoreScrollPosition(); });
 }
 
-static bool containsPlugin(const MOBase::IModInterface* mod, const MOBase::IPluginGame* game)
+void PluginsWidget::saveScrollPosition() const
 {
-  const auto fileTree = mod ? mod->fileTree() : nullptr;
-  if (!fileTree)
-    return false;
-  std::shared_ptr<const MOBase::IFileTree> searchDir;
-  if (!game->modDataDirectory().isEmpty()) {
-    searchDir = fileTree->findDirectory(game->modDataDirectory());
-  } else {
-    searchDir = fileTree;
+  if (const auto* const scrollBar = ui->pluginList->verticalScrollBar()) {
+    Settings::instance()->set("plugin_list_scroll", scrollBar->value());
   }
-  if (searchDir) {
-    return std::ranges::any_of(*searchDir, [&](auto&& entry) {
-      if (!entry)
-        return false;
-      const QString filename = entry->name();
-      return filename.endsWith(u".esp"_s, Qt::CaseInsensitive) ||
-             filename.endsWith(u".esm"_s, Qt::CaseInsensitive) ||
-             filename.endsWith(u".esl"_s, Qt::CaseInsensitive);
-    });
-  }
-  return false;
 }
 
-void PluginsWidget::onModStateChanged(
-    const std::map<QString, MOBase::IModList::ModStates>& mods)
+void PluginsWidget::restoreScrollPosition()
 {
-  // HACK: the virtual file tree won't update until the next refresh, so keep track of
-  // any mods that might be newly activated
-  const auto modList = m_Organizer->modList();
-  if (!modList)
+  auto* const scrollBar = ui->pluginList->verticalScrollBar();
+  if (!scrollBar) {
+    m_PendingScrollPosition = -1;
     return;
+  }
 
-  for (const auto& [modName, modState] : mods) {
-    const auto mod = modList->getMod(modName);
-    if (containsPlugin(mod, m_Organizer->managedGame())) {
-      m_PluginList->notifyPendingState(modName, modState);
+  const int persisted =
+      Settings::instance()->get<int>("plugin_list_scroll", scrollBar->value());
+  const int target = m_PendingScrollPosition >= 0 ? m_PendingScrollPosition : persisted;
+  scrollBar->setValue(target);
+  m_PendingScrollPosition = -1;
+}
+
+void PluginsWidget::refreshPluginList(bool invalidate)
+{
+  // Rebuilding the list would free the file entries and records the plugin
+  // info dialog is still pointing at; replay the refresh once it closes.
+  if (m_PluginInfoOpen) {
+    m_RefreshDeferred = true;
+    return;
+  }
+
+  m_SyncTimer->stop();
+  // A refresh resets the view. The built-in list refreshes for every change of
+  // the active tab, so skip it if there is nothing to pick up.
+  if (!invalidate && !m_PluginList->isStale() && m_PluginListModel->syncFromCore()) {
+    return;
+  }
+
+  if (m_PluginListModel->rowCount() > 0) {
+    m_PendingScrollPosition = ui->pluginList->verticalScrollBar()->value();
+    saveScrollPosition();
+  }
+
+  if (invalidate) {
+    m_PluginListModel->invalidate();
+  } else {
+    m_PluginListModel->refresh();
+  }
+
+  if (!m_DidInitialRefresh && m_PluginListModel->rowCount() > 0) {
+    m_DidInitialRefresh = true;
+    if (Settings::instance()->autoCleanGroupSeparatorsOnStartup()) {
+      m_PluginListModel->cleanEmptyGroups();
     }
   }
-  m_PluginListModel->refresh();
+
+  updatePluginCount();
 }
 
-bool PluginsWidget::onAboutToRun([[maybe_unused]] const QString& binary)
+void PluginsWidget::syncPluginList()
 {
-  m_PluginList->writePluginLists();
+  // The info dialog shows plugins by their position. It catches up afterwards.
+  if (!m_PluginInfoOpen && !m_PluginListModel->syncFromCore()) {
+    refreshPluginList();
+  }
+}
 
-  const auto profilePath = QDir(m_Organizer->profilePath());
-  const auto pluginsName = QDir::cleanPath(profilePath.absoluteFilePath("plugins.txt"));
-  const auto loadOrderName =
-      QDir::cleanPath(profilePath.absoluteFilePath("loadorder.txt"));
-  const auto parent = this->topLevelWidget();
+void PluginsWidget::onAboutToRun()
+{
+  const auto* const plugins = m_Organizer->pluginList();
+  m_BeforeRun               = {.order = pluginOrder(), .active = {}};
+  for (const auto& name : m_BeforeRun->order) {
+    if (plugins->state(name) == MOBase::IPluginList::STATE_ACTIVE) {
+      m_BeforeRun->active.insert(name.toLower());
+    }
+  }
+}
 
-  if (QFileInfo::exists(pluginsName + ".snapshot")) {
-    MOBase::shellDeleteQuiet(pluginsName + ".snapshot", parent);
+void PluginsWidget::onFinishedRun(const QString& binary)
+{
+  const auto name = QFileInfo(binary).fileName();
+  // Sorting is the whole point of running LOOT.
+  if (name.compare(u"LOOT.exe"_s, Qt::CaseInsensitive) == 0) {
+    m_BeforeRun.reset();
+  }
+  // The built-in list reads the load order files in the refresh that follows.
+  m_FinishedBinary = name;
+}
+
+QStringList PluginsWidget::pluginOrder() const
+{
+  const auto* const plugins = m_Organizer->pluginList();
+  QStringList order         = plugins->pluginNames();
+  std::ranges::sort(order, {}, [plugins](const QString& name) {
+    return plugins->priority(name);
+  });
+  return order;
+}
+
+void PluginsWidget::checkLoadOrderChanged()
+{
+  const auto before = std::exchange(m_BeforeRun, std::nullopt);
+  const auto binary = std::exchange(m_FinishedBinary, QString());
+  if (!before || !Settings::instance()->externalChangeWarning()) {
+    return;
   }
 
-  if (QFileInfo::exists(loadOrderName + ".snapshot")) {
-    MOBase::shellDeleteQuiet(loadOrderName + ".snapshot", parent);
+  // Tools often add plugins of their own. That is not a change of the order.
+  const auto* const plugins = m_Organizer->pluginList();
+  const auto common         = [](const QStringList& names, const QStringList& other) {
+    const QSet<QString> known{other.begin(), other.end()};
+    QStringList result;
+    std::ranges::copy_if(names, std::back_inserter(result), [&](const QString& name) {
+      return known.contains(name);
+    });
+    return result;
+  };
+
+  const auto after       = pluginOrder();
+  const auto commonAfter = common(after, before->order);
+  QStringList enable;
+  QStringList disable;
+  for (const auto& name : commonAfter) {
+    const bool was = before->active.contains(name.toLower());
+    const bool is  = plugins->state(name) == MOBase::IPluginList::STATE_ACTIVE;
+    if (was != is) {
+      (was ? enable : disable).append(name);
+    }
   }
 
-  if (QFileInfo(binary).fileName().compare("lootcli.exe") != 0) {
-    createBackup(pluginsName, "snapshot", parent);
-    createBackup(loadOrderName, "snapshot", parent);
-    m_IsRunningApp = true;
+  if (commonAfter == common(before->order, after) && enable.isEmpty() &&
+      disable.isEmpty()) {
+    return;
+  }
+
+  if (QMessageBox::warning(
+          topLevelWidget(), tr("Load order changed"),
+          tr("Load order was changed while running %1. Keep changes?").arg(binary),
+          QMessageBox::Yes | QMessageBox::No,
+          QMessageBox::Yes) == QMessageBox::Yes) {
+    return;
+  }
+
+  m_PanelInterface->setPluginOrder(before->order);
+  if (!enable.isEmpty()) {
+    m_PanelInterface->setPluginsEnabled(enable, true);
+  }
+  if (!disable.isEmpty()) {
+    m_PanelInterface->setPluginsEnabled(disable, false);
+  }
+  syncPluginList();
+}
+
+void PluginsWidget::onSettingChanged(const QString& key)
+{
+  if (key == u"enable_sort_button"_s) {
+    updateSortButton();
+  } else if (key == u"enable_plugin_grouping"_s) {
+    applyGroupingSetting();
+    updateGroupActionVisibility();
+  } else if (key == u"enable_reset_groups_button"_s ||
+             key == u"enable_clean_groups_button"_s) {
+    updateGroupActionVisibility();
+  } else if (key == u"enable_plugin_conflict_management"_s) {
+    ui->pluginList->showColumn(PluginListModel::COL_CONFLICTS);
+    applyConflictManagementSetting();
+    // Whether records are scanned up-front depends on this setting.
+    refreshPluginList(true);
+  } else if (key == u"enable_cell_conflict_detection"_s) {
+    if (Settings::instance()->enablePluginConflictManagement()) {
+      refreshPluginList(true);
+    }
+  }
+}
+
+void PluginsWidget::updateSortButton()
+{
+  ui->sortButton->setVisible(Settings::instance()->enableSortButton() &&
+                             m_PanelInterface->canSort());
+}
+
+void PluginsWidget::updateGroupActionVisibility()
+{
+  const auto* const settings = Settings::instance();
+  const bool groupingEnabled = settings->enablePluginGrouping();
+  const bool showReset = groupingEnabled && settings->enableResetGroupsButton();
+  const bool showClean = groupingEnabled && settings->enableCleanGroupsButton();
+
+
+  if (resetGroupsAction) {
+    resetGroupsAction->setVisible(showReset);
+  }
+
+  if (cleanGroupsAction) {
+    cleanGroupsAction->setVisible(showClean);
+  }
+}
+
+void PluginsWidget::applyConflictManagementSetting()
+{
+  const bool enabled = Settings::instance()->enablePluginConflictManagement();
+
+  if (!enabled) {
+    ui->pluginList->setColumnHidden(PluginListModel::COL_CONFLICTS, true);
+    // The records count is a by-product of the conflict scan.
+    ui->pluginList->setColumnHidden(PluginListModel::COL_RECORDS, true);
+  }
+
+  if (toggleIgnoreMasters) {
+    toggleIgnoreMasters->setEnabled(enabled);
+    if (!enabled) {
+      toggleIgnoreMasters->setChecked(false);
+    }
+  }
+
+  m_PluginListModel->invalidateConflicts();
+  ui->pluginList->updateOverwriteMarkers();
+}
+
+bool PluginsWidget::confirmMassOperation(const QString& text) const
+{
+  if (!Settings::instance()->confirmMassOperations()) {
+    return true;
+  }
+
+  return QMessageBox::question(topLevelWidget(), tr("Confirm"), text,
+                               QMessageBox::Yes | QMessageBox::No) ==
+         QMessageBox::Yes;
+}
+
+bool PluginsWidget::selectedSingleGroup(QString* groupName) const
+{
+  if (!Settings::instance()->enablePluginGrouping()) {
+    return false;
+  }
+
+  const auto selected = ui->pluginList->selectionModel()->selectedRows();
+  if (selected.size() != 1) {
+    return false;
+  }
+
+  const auto idx = selected.first();
+  if (!idx.isValid() || !idx.model()->hasChildren(idx)) {
+    return false;
+  }
+
+  if (groupName) {
+    *groupName = idx.data().toString();
   }
 
   return true;
 }
 
-void PluginsWidget::onFinishedRun(const QString& binary,
-                                  [[maybe_unused]] unsigned int exitCode)
+void PluginsWidget::renameSelectedGroup()
 {
-  const auto binaryName = QFileInfo(binary).fileName();
-  if (binaryName.compare("lootcli.exe", Qt::CaseInsensitive) == 0) {
+  QString oldGroup;
+  if (!selectedSingleGroup(&oldGroup)) {
     return;
   }
 
-  // queue up behind the vanilla callbacks which might not have run yet, so we can react
-  // after loadorder.txt changes
-  m_Organizer->onNextRefresh([=, this]() {
-    m_PluginList->refresh();
-    checkLoadOrderChanged(binaryName);
-    m_IsRunningApp          = false;
-    m_ExternalStatesChanged = false;
-  });
-}
+  bool ok = false;
+  const QString group = QInputDialog::getText(topLevelWidget(), tr("Rename Group..."),
+                                              tr("Please enter a name:"),
+                                              QLineEdit::Normal, oldGroup, &ok);
 
-void PluginsWidget::onSettingChanged(const QString& key,
-                                     [[maybe_unused]] const QVariant& oldValue,
-                                     const QVariant& newValue)
-{
-  if (key == u"enable_sort_button"_s) {
-    // Sort button permanently hidden — no LOOT integration.
-    ui->sortButton->setVisible(false);
-  }
-}
-
-static QByteArray hashFile(const QString& filePath)
-{
-  QCryptographicHash hash{QCryptographicHash::Sha1};
-  QFile file{filePath};
-  if (file.open(QIODevice::ReadOnly)) {
-    hash.addData(file.readAll());
-  } else {
-    return ""_ba;
-  }
-
-  return hash.result();
-}
-
-// Return a normalized signature of a plugins.txt / loadorder.txt so the load-
-// order-changed check can tell a cosmetic rewrite (case fix, line-ending flip,
-// trailing newline, BOM, stray blank line) apart from an actual reorder or add/
-// remove.  On a case-sensitive filesystem MO2 often rewrites loadorder.txt
-// during post-run refresh to match the on-disk case of each plugin, which
-// would otherwise fire the warning on every launch.
-static QStringList normalizedPluginList(const QString& filePath)
-{
-  QFile file{filePath};
-  if (!file.open(QIODevice::ReadOnly)) {
-    return {};
-  }
-
-  QStringList out;
-  const QByteArray raw = file.readAll();
-  for (const QByteArray& rawLine : raw.split('\n')) {
-    QString line = QString::fromUtf8(rawLine).trimmed();
-    if (line.isEmpty() || line.startsWith('#')) {
-      continue;
-    }
-    // plugins.txt may prefix active entries with '*' — strip it so a re-sort
-    // that flips active state order isn't treated as a load-order edit here.
-    if (line.startsWith('*')) {
-      line = line.mid(1);
-    }
-    out.append(line.toLower());
-  }
-  return out;
-}
-
-void PluginsWidget::checkLoadOrderChanged(const QString& binaryName)
-{
-  const auto profilePath = QDir(m_Organizer->profilePath());
-  const auto pluginsName = QDir::cleanPath(profilePath.absoluteFilePath("plugins.txt"));
-  const auto loadOrderName =
-      QDir::cleanPath(profilePath.absoluteFilePath("loadorder.txt"));
-  const auto parent = this->topLevelWidget();
-
-  const auto pluginsSnapshot   = pluginsName + ".snapshot";
-  const auto loadOrderSnapshot = loadOrderName + ".snapshot";
-
-  const auto pluginsFile   = QFileInfo(pluginsName);
-  const auto loadOrderFile = QFileInfo(loadOrderName);
-
-  if (!QFileInfo(loadOrderSnapshot).exists())
-    return;
-
-  const bool enableWarning = Settings::instance()->externalChangeWarning();
-
-  // Compare normalized plugin name lists instead of raw byte hashes: MO2's
-  // post-run refresh rewrites loadorder.txt with filesystem-correct case,
-  // which flips the sha1 even when the actual order/contents didn't change.
-  const bool loadOrderChanged =
-      normalizedPluginList(loadOrderName) != normalizedPluginList(loadOrderSnapshot);
-  const bool pluginsChanged =
-      normalizedPluginList(pluginsName) != normalizedPluginList(pluginsSnapshot);
-
-  // we just refreshed and rewrote loadorder.txt if plugins.txt changed
-  if (enableWarning &&
-      (m_ExternalStatesChanged || loadOrderChanged || pluginsChanged)) {
-
-    if (false) {
-      // LOOT integration removed for Fluorine port.
-    } else {
-      const auto response = QMessageBox::warning(
-          parent, tr("Load order changed"),
-          tr("Load order was changed while running %1. Keep changes?").arg(binaryName),
-          QMessageBox::Yes | QMessageBox::No);
-
-      if (response == QMessageBox::No) {
-        if (!tryRestore(pluginsName, "snapshot", true, parent) ||
-            !tryRestore(loadOrderName, "snapshot", true, parent)) {
-          const auto e = ::GetLastError();
-
-          QMessageBox::critical(
-              this, tr("Restore failed"),
-              tr("Failed to restore the backup. Errorcode: %1")
-                  .arg(QString::fromStdWString(MOBase::formatSystemMessage(e))));
-
-          return;
-        }
-      }
-    }
-  }
-
-  MOBase::shellDeleteQuiet(pluginsSnapshot, parent);
-  MOBase::shellDeleteQuiet(loadOrderSnapshot, parent);
-  m_PluginListModel->invalidate();
-}
-
-void PluginsWidget::importLootGroups()
-{
-  // LOOT integration removed for Fluorine port.
-}
-
-void PluginsWidget::synchronizePluginLists(MOBase::IOrganizer* organizer)
-{
-  MOBase::IPluginList* const ipluginlist = organizer->pluginList();
-  if (ipluginlist == nullptr || ipluginlist == m_PluginList) {
+  if (!ok || group.isEmpty() || group == oldGroup) {
     return;
   }
 
-  std::function<void()> startRefresh = [this] {
-    m_OrganizerRefreshing = true;
-    m_PluginList->flushPendingStates();
-    // if we just finished running an application, we want the vanilla plugin list to
-    // finish reading and rewriting the load order files so that we don't end up
-    // ignoring the change
-    if (!m_IsRunningApp) {
-      // Fluorine port: non-invalidating refresh. Upstream uses invalidate()
-      // which re-parses every plugin through the TES reader on each organizer
-      // refresh — over FUSE VFS with 100+ plugins that freezes the GUI for
-      // seconds on every mod enable/disable. Incremental refresh only parses
-      // new plugins; cached ones stay.
-      m_PluginListModel->refresh();
-    }
-  };
+  m_PluginListModel->renameGroup(oldGroup,
+                                 m_PluginListModel->uniqueGroupName(group, oldGroup));
+}
 
-  organizer->onNextRefresh(startRefresh, false);
+void PluginsWidget::removeSelectedGroup()
+{
+  QString group;
+  if (!selectedSingleGroup(&group)) {
+    return;
+  }
 
-  ipluginlist->onRefreshed([this, organizer, startRefresh]() {
-    if (m_OrganizerRefreshing) {
-      m_OrganizerRefreshing = false;
-      organizer->onNextRefresh(startRefresh, false);
+  if (!confirmMassOperation(
+          tr("Are you sure you want to remove \"%1\"?").arg(group))) {
+    return;
+  }
+
+  m_PluginListModel->removeGroup(group);
+}
+
+void PluginsWidget::mergeSelectedGroup()
+{
+  QString fromGroup;
+  if (!selectedSingleGroup(&fromGroup)) {
+    return;
+  }
+
+  GUI::ListDialog dialog{*Settings::instance(), topLevelWidget()};
+  dialog.setWindowTitle(tr("Merge Group Into..."));
+
+  QStringList choices = m_PluginListModel->groups();
+  choices.removeAll(fromGroup);
+  dialog.setChoices(choices);
+
+  if (dialog.exec() != QDialog::Accepted) {
+    return;
+  }
+
+  const QString toGroup = dialog.getChoice();
+  if (toGroup.isEmpty()) {
+    return;
+  }
+
+  m_PluginListModel->mergeGroup(fromGroup, toGroup);
+}
+
+void PluginsWidget::applyGroupingSetting()
+{
+  const bool groupingEnabled = Settings::instance()->enablePluginGrouping();
+
+  // The group proxy is attached to the sort proxy only while grouping is on.
+  // Left attached, it would rebuild its whole group tree on every source
+  // change and shuffle persistent indexes nobody looks at - and any stale
+  // mapping it produced could crash the view later.
+  if (groupingEnabled && m_GroupProxy->sourceModel() != m_SortProxy) {
+    m_GroupProxy->setSourceModel(m_SortProxy);
+  }
+
+  auto* const model = groupingEnabled
+                          ? static_cast<QAbstractItemModel*>(m_GroupProxy)
+                          : static_cast<QAbstractItemModel*>(m_SortProxy);
+
+  if (ui->pluginList->model() != model) {
+    ui->pluginList->setModel(model);
+    ui->pluginList->sortByColumn(PluginListModel::COL_PRIORITY, Qt::AscendingOrder);
+  }
+
+  // Detach only after the view stopped using the proxy.
+  if (!groupingEnabled && m_GroupProxy->sourceModel()) {
+    m_GroupProxy->setSourceModel(nullptr);
+  }
+
+  if (m_ViewSelectionChangedConnection) {
+    disconnect(m_ViewSelectionChangedConnection);
+  }
+  m_ViewSelectionChangedConnection =
+      connect(ui->pluginList->selectionModel(), &QItemSelectionModel::selectionChanged,
+              this, &PluginsWidget::onSelectionChanged);
+
+  if (!groupingEnabled) {
+    ui->pluginList->collapseAll();
+  }
+}
+
+void PluginsWidget::followPluginList()
+{
+  // The built-in list signals several times for one operation, and sometimes in
+  // the middle of it, so wait until it is done.
+  m_RefreshTimer = new QTimer(this);
+  m_RefreshTimer->setSingleShot(true);
+  m_RefreshTimer->setInterval(0);
+  connect(m_RefreshTimer, &QTimer::timeout, this, [this]() {
+    refreshPluginList();
+    if (!m_FinishedBinary.isEmpty()) {
+      checkLoadOrderChanged();
     }
   });
 
-  ipluginlist->onPluginMoved(
-      [this](const QString& name, int oldPriority, int newPriority) {
-        if (m_OrganizerRefreshing)
-          return;
-        m_PluginListModel->movePlugin(name, oldPriority, newPriority);
-      });
+  m_SyncTimer = new QTimer(this);
+  m_SyncTimer->setSingleShot(true);
+  m_SyncTimer->setInterval(0);
+  connect(m_SyncTimer, &QTimer::timeout, this, &PluginsWidget::syncPluginList);
 
-  ipluginlist->onPluginStateChanged(
-      [this](const std::map<QString, MOBase::IPluginList::PluginStates>& infos) {
-        if (m_OrganizerRefreshing)
-          return;
-        m_PluginListModel->changePluginStates(infos);
-      });
-
-  m_PluginList->onPluginMoved([=, this](const QString& name,
-                                        [[maybe_unused]] int oldPriority,
-                                        int newPriority) {
-    if (m_PluginList->isRefreshing())
-      return;
-
-    ipluginlist->setPriority(name, newPriority);
+  const QPointer<PluginsWidget> self{this};
+  m_Organizer->pluginList()->onRefreshed([self]() {
+    if (self) {
+      self->m_SyncTimer->stop();
+      self->m_RefreshTimer->start();
+    }
+  });
+  m_PanelInterface->onPluginListChanged(this, [this]() {
+    if (!m_RefreshTimer->isActive()) {
+      m_SyncTimer->start();
+    }
   });
 
-  m_PluginList->onPluginStateChanged(
-      [=, this](const std::map<QString, MOBase::IPluginList::PluginStates>& infos) {
-        if (m_IsRunningApp) {
-          m_ExternalStatesChanged = true;
-        }
-
-        if (m_PluginList->isRefreshing() || infos.empty())
-          return;
-
-        for (const auto& [name, state] : infos) {
-          m_PanelInterface->setPluginState(name,
-                                           state == MOBase::IPluginList::STATE_ACTIVE);
-        }
-      });
+  m_RefreshTimer->start();
 }
 
 }  // namespace BSPluginList

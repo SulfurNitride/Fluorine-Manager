@@ -78,15 +78,20 @@ Newer LOOT releases changed their Wine runtime requirements; see
 Fluorine verifies the download and prepares the replacement before replacing
 an existing installation. Cancelling a download keeps the previous installation.
 
-## Why Is Bethesda Plugin Manager Disabled?
+## How Do I Group Plugins?
 
-Fluorine automatically disables the Bethesda Plugin Manager extension at startup
-because its replacement Plugins panel conflicts with the workspace. The built-in
-**Plugins** tab remains available, including in setups that previously enabled
-the extension. **Settings > Plugins** shows the reason it cannot be enabled.
+Enable **Bethesda Plugin Manager** in **Settings > Plugins** and restart. It
+replaces the list in the **Plugins** tab with one that can group plugins, show
+which records they conflict on, and hold a note for each plugin. It is off by
+default.
 
-This is a runtime compatibility block: the extension's files and saved settings
-are preserved. It does not disable your game's ESP, ESM, or ESL plugins.
+Right-click a plugin for groups, notes and locking. Right-click the column
+headers to choose columns. Groups and notes are stored per profile in
+`plugingroups.txt` and `pluginnotes.txt`, so groups you made in Mod Organizer 2
+work if you copy the profile. A plugin keeps its group while its mod is disabled.
+
+Load order, enabled plugins and locked positions are the same ones the built-in
+list uses. You can turn the extension off at any time without losing them.
 
 ## Does UTF-8 Support Change My Game's Language?
 

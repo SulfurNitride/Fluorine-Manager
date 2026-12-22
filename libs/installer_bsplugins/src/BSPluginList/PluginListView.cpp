@@ -14,6 +14,7 @@
 #include <widgetutility.h>
 
 #include <QHeaderView>
+#include <QMenu>
 #include <QSortFilterProxyModel>
 
 #include <stdexcept>
@@ -40,12 +41,40 @@ void PluginListView::setup()
   header()->resizeSection(PluginListModel::COL_FLAGS, 60);
   header()->resizeSection(PluginListModel::COL_PRIORITY, 62);
   header()->resizeSection(PluginListModel::COL_MODINDEX, 79);
+  header()->resizeSection(PluginListModel::COL_RECORDS, 70);
+  for (const int column :
+       {PluginListModel::COL_FORMVERSION, PluginListModel::COL_HEADERVERSION,
+        PluginListModel::COL_AUTHOR, PluginListModel::COL_DESCRIPTION,
+        PluginListModel::COL_RECORDS}) {
+    header()->hideSection(column);
+  }
   header()->setSectionResizeMode(0, QHeaderView::Stretch);
+
+  header()->setContextMenuPolicy(Qt::CustomContextMenu);
+  connect(header(), &QHeaderView::customContextMenuRequested, this,
+          &PluginListView::showColumnMenu);
 
   connect(this, &QTreeView::collapsed, this, &PluginListView::updateOverwriteMarkers);
   connect(this, &QTreeView::expanded, this, &PluginListView::updateOverwriteMarkers);
-  connect(selectionModel(), &QItemSelectionModel::selectionChanged, this,
-          &PluginListView::updateOverwriteMarkers);
+}
+
+void PluginListView::showColumnMenu(const QPoint& pos)
+{
+  QMenu menu;
+  for (int column = 1; column < model()->columnCount(); ++column) {
+    if (column == PluginListModel::COL_CONFLICTS &&
+        !Settings::instance()->enablePluginConflictManagement()) {
+      continue;
+    }
+    auto* const action =
+        menu.addAction(model()->headerData(column, Qt::Horizontal).toString());
+    action->setCheckable(true);
+    action->setChecked(!isColumnHidden(column));
+    connect(action, &QAction::toggled, this, [this, column](bool checked) {
+      setColumnHidden(column, !checked);
+    });
+  }
+  menu.exec(header()->viewport()->mapToGlobal(pos));
 }
 
 void PluginListView::setModel(QAbstractItemModel* model)
@@ -55,7 +84,7 @@ void PluginListView::setModel(QAbstractItemModel* model)
     if (proxyModel) {
       if (const auto groupProxy = qobject_cast<PluginGroupProxyModel*>(proxyModel)) {
         connect(groupProxy, &PluginGroupProxyModel::groupRenameRequested, this,
-                &PluginListView::onGroupRenameRequested);
+                &PluginListView::onGroupRenameRequested, Qt::UniqueConnection);
       } else if (const auto sortProxy =
                      qobject_cast<PluginSortFilterProxyModel*>(proxyModel)) {
         m_SortProxy = sortProxy;
@@ -72,6 +101,34 @@ void PluginListView::setModel(QAbstractItemModel* model)
   }
 
   QTreeView::setModel(model);
+
+  for (const auto& connection : m_ModelConnections) {
+    disconnect(connection);
+  }
+  m_ModelConnections.clear();
+  invalidateGroupColorCache();
+
+  if (model) {
+    // Group ids are indexes into the proxy's item table and are reused when it
+    // rebuilds, so anything that reshapes the rows must drop the cache.
+    const auto dropCache = [this]() {
+      invalidateGroupColorCache();
+    };
+    m_ModelConnections = {
+        connect(model, &QAbstractItemModel::modelReset, this, dropCache),
+        connect(model, &QAbstractItemModel::layoutChanged, this, dropCache),
+        connect(model, &QAbstractItemModel::rowsInserted, this, dropCache),
+        connect(model, &QAbstractItemModel::rowsRemoved, this, dropCache),
+        connect(model, &QAbstractItemModel::rowsMoved, this, dropCache),
+    };
+  }
+
+  if (m_SelectionChangedConnection) {
+    disconnect(m_SelectionChangedConnection);
+  }
+  m_SelectionChangedConnection =
+      connect(selectionModel(), &QItemSelectionModel::selectionChanged, this,
+              &PluginListView::updateOverwriteMarkers);
 }
 
 QRect PluginListView::visualRect(const QModelIndex& index) const
@@ -113,6 +170,11 @@ QColor PluginListView::markerColor(const QModelIndex& index) const
 
   const auto rowIndex = index.siblingAtColumn(0);
   if (model()->hasChildren(rowIndex) && !isExpanded(rowIndex)) {
+    const auto cached = m_GroupColorCache.constFind(rowIndex.internalId());
+    if (cached != m_GroupColorCache.constEnd()) {
+      return cached.value();
+    }
+
     std::vector<QColor> colors;
     for (int i = 0; i < model()->rowCount(rowIndex); ++i) {
       const auto childIndex = model()->index(i, index.column(), rowIndex);
@@ -123,20 +185,22 @@ QColor PluginListView::markerColor(const QModelIndex& index) const
     }
 
     if (colors.empty()) {
+      m_GroupColorCache.insert(rowIndex.internalId(), QColor());
       return QColor();
     }
 
-    int r = 0, g = 0, b = 0, a = 0;
+    unsigned int r = 0, g = 0, b = 0, a = 0;
     for (const auto& color : colors) {
-      r += color.red();
-      g += color.green();
-      b += color.blue();
-      a += color.alpha();
+      r += static_cast<unsigned int>(color.red());
+      g += static_cast<unsigned int>(color.green());
+      b += static_cast<unsigned int>(color.blue());
+      a += static_cast<unsigned int>(color.alpha());
     }
-
-    return QColor(
-        static_cast<int>(r / colors.size()), static_cast<int>(g / colors.size()),
-        static_cast<int>(b / colors.size()), static_cast<int>(a / colors.size()));
+    const auto n = static_cast<unsigned int>(colors.size());
+    const QColor average{static_cast<int>(r / n), static_cast<int>(g / n),
+                         static_cast<int>(b / n), static_cast<int>(a / n)};
+    m_GroupColorCache.insert(rowIndex.internalId(), average);
+    return average;
   }
 
   return QColor();
@@ -186,6 +250,7 @@ static void visitRows(const QAbstractItemModel* model,
 
 void PluginListView::setHighlightedOrigins(const QStringList& origins)
 {
+  invalidateGroupColorCache();
   m_Markers.highlight.clear();
   visitRows(model(), [this, &origins](auto&& idx) {
     const auto origin = idx.data(PluginListModel::OriginRole).toString();
@@ -200,6 +265,7 @@ void PluginListView::setHighlightedOrigins(const QStringList& origins)
 
 void PluginListView::clearOverwriteMarkers()
 {
+  invalidateGroupColorCache();
   m_Markers.overriding.clear();
   m_Markers.overridden.clear();
   m_Markers.overwritingAux.clear();
@@ -369,27 +435,8 @@ QModelIndexList PluginListView::indexViewToModel(const QModelIndexList& indices,
 void PluginListView::onGroupRenameRequested(const QModelIndex& index,
                                             const QString& name)
 {
-  if (!index.model()->hasChildren(index)) {
-    return;
-  }
-
-  QModelIndexList sourceRows;
-  for (int row = 0, count = index.model()->rowCount(index); row < count; ++row) {
-    const auto childIndex = index.model()->index(row, 0, index);
-    sourceRows.append(indexViewToModel(childIndex, m_PluginModel));
-  }
-
-  const auto persistentIndex = QPersistentModelIndex(index.model()->index(0, 0, index));
-  const bool expanded        = isExpanded(index);
-
-  m_PluginModel->setGroup(sourceRows, name);
-
-  const auto newIndex = persistentIndex.parent();
-  const auto newRight = newIndex.siblingAtColumn(index.model()->columnCount() - 1);
-  setExpanded(newIndex, expanded);
-  selectionModel()->select(QItemSelection(newIndex, newRight),
-                           QItemSelectionModel::ClearAndSelect);
-  selectionModel()->setCurrentIndex(newIndex, QItemSelectionModel::Current);
+  const QString oldName = index.data().toString();
+  m_PluginModel->renameGroup(oldName, m_PluginModel->uniqueGroupName(name, oldName));
 }
 
 }  // namespace BSPluginList

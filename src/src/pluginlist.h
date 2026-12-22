@@ -299,6 +299,25 @@ public slots:
   //
   void toggleState(const QModelIndexList& indices);
 
+  // The functions below are for a panel that replaces the built-in one and shows
+  // this list in its own way. It finds them by name, see MOPanelInterface in
+  // installer_bsplugins.
+
+  // enable/disable the given plugins
+  //
+  void setPluginsEnabled(const QStringList& names, bool enabled);
+
+  // put the plugins in the given order, as far as masters, plugin types and
+  // locked plugins allow; plugins that are not given go to the end
+  //
+  void setPluginOrder(const QStringList& names);
+
+  // pin plugins to their current load order index, or release them
+  //
+  void setPluginsLocked(const QStringList& names, bool locked);
+
+  QStringList lockedPlugins() const;
+
   /**
    * @brief The currently managed game has changed
    * @param gamePlugin

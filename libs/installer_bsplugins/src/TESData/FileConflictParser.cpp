@@ -1,4 +1,5 @@
 #include "FileConflictParser.h"
+#include "MOPlugin/Settings.h"
 #include "PluginList.h"
 
 #include <log.h>
@@ -10,19 +11,31 @@ namespace TESData
 {
 
 FileConflictParser::FileConflictParser(PluginList* pluginList, FileInfo* plugin,
-                                       MOBase::BethesdaPluginDisplay support)
-    : m_PluginList{pluginList}, m_Plugin{plugin}, m_Support{support}
+                                       MOBase::BethesdaPluginDisplay support,
+                                       bool parseRecords)
+    : m_PluginList{pluginList}, m_Plugin{plugin}, m_Support{support},
+      m_ParseRecords{parseRecords}
 {
   m_PluginName = m_Plugin->name().toStdString();
 }
 
 bool FileConflictParser::Group(TESFile::GroupData group)
 {
+  // When records are not requested (conflict management off), skipping every
+  // group makes the reader read only the TES4 header (masters, flags, author).
+  if (!m_ParseRecords) {
+    return false;
+  }
+
   if (group.hasDirectParent()) {
+
+    if (!Settings::instance()->enableCellConflictDetection()) {
+      return false;
+    }
     m_CurrentPath.push(group, m_Masters, m_PluginName);
     m_PluginList->addGroupPlaceholder(m_PluginName, m_CurrentPath);
-    m_CurrentPath.pop();
-    return false;
+
+    return true;
   }
 
   if (m_Masters.empty() && group.hasFormType() && group.formType() != "GMST"_ts &&
@@ -70,9 +83,8 @@ bool FileConflictParser::Form(TESFile::FormData form)
   default:
     m_CurrentPath.setFormId(form.formId(), m_Masters, m_PluginName);
 
-    const int localModIndex   = form.localModIndex();
-    const bool isMasterRecord = localModIndex < m_Masters.size();
-    return isMasterRecord;
+
+    return true;
   }
 }
 

@@ -100,6 +100,15 @@ target_link_libraries(test_falloutnv_plugin_types PRIVATE
     mo2::esptk mo2::uibase Qt6::Widgets bsplugins ZLIB::ZLIB GTest::gtest_main)
 add_test(NAME test_falloutnv_plugin_types COMMAND test_falloutnv_plugin_types)
 
+add_executable(test_bsplugins_panel EXCLUDE_FROM_ALL test_bsplugins_panel.cpp)
+set_target_properties(test_bsplugins_panel PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
+target_compile_options(test_bsplugins_panel PRIVATE
+    "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase"
+    "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase/game_features")
+target_link_libraries(test_bsplugins_panel PRIVATE
+    mo2::uibase Qt6::Widgets bsplugins ZLIB::ZLIB GTest::gtest)
+add_test(NAME test_bsplugins_panel COMMAND test_bsplugins_panel)
+
 # ---------------------------------------------------------------------------
 # BSA/BA2 extraction path normalization tests
 # ---------------------------------------------------------------------------
@@ -1293,7 +1302,7 @@ add_custom_target(fluorine-tests
             test_nativeprocess test_pluginprocessregistry
             test_game_artwork test_settings_navigation test_fluorine_menu_bar
             test_library_setup_panel
-            test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
+            test_esptk_tes3 test_falloutnv_plugin_types test_bsplugins_panel test_bsatk_extraction test_executable_options test_steam_cloud
             test_conflict_sorting test_launch_environment test_audioruntime
             test_plugincompatibility test_pefileutils test_peversion test_hostprocessenvironment test_windowsprograms test_curatedguide
             test_metainiutils test_fomoddependency test_fomodpaths test_fomoddialog test_registry_ini test_persistentcookiejar test_fluorineupdater
@@ -1481,6 +1490,12 @@ add_library(workspace_smoke_probe SHARED EXCLUDE_FROM_ALL workspace_smoke_probe.
 target_link_libraries(workspace_smoke_probe PRIVATE Qt6::Widgets Qt6::Test)
 set_target_properties(workspace_smoke_probe PROPERTIES CXX_STANDARD 23)
 add_dependencies(fluorine-tests workspace_smoke_probe)
+
+add_library(plugin_panel_smoke_probe SHARED EXCLUDE_FROM_ALL
+    plugin_panel_smoke_probe.cpp)
+target_link_libraries(plugin_panel_smoke_probe PRIVATE Qt6::Widgets Qt6::Test)
+set_target_properties(plugin_panel_smoke_probe PROPERTIES CXX_STANDARD 23)
+add_dependencies(fluorine-tests plugin_panel_smoke_probe)
 
 add_executable(test_installprogressview EXCLUDE_FROM_ALL
     test_installprogressview.cpp

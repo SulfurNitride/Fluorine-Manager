@@ -20,10 +20,11 @@ parser.add_argument('--registered-alias', action='store_true', help='Exercise a 
 parser.add_argument('--fresh-layout', action='store_true', help='Check the default without a saved legacy layout')
 parser.add_argument('--installer', action='store_true', help='Exercise the native modlist installer with an offline fixture engine')
 parser.add_argument('--management', action='store_true', help='Exercise profile and executable dialogs in the isolated setup')
+parser.add_argument('--plugin-panel', action='store_true', help='Exercise Bethesda Plugin Manager in the isolated setup')
 parser.add_argument('--font-size', type=int, default=0, help='App font override in pixels; zero uses the theme default')
 args = parser.parse_args()
-if args.installer and args.management:
-    parser.error('--installer and --management are separate fixture modes')
+if args.installer + args.management + args.plugin_panel > 1:
+    parser.error('--installer, --management and --plugin-panel are separate fixture modes')
 if not 0 <= args.font_size <= 48:
     parser.error('--font-size must be between 0 and 48')
 repo = pathlib.Path(__file__).resolve().parents[2]
@@ -54,16 +55,50 @@ record=struct.pack('<4sIIIIHH',b'TES4',len(hedr),1,0,0,15,0)+hedr
 (game/'Data/FalloutNV.esm').write_bytes(record)
 (game/'Data/DeadMoney.esm').write_bytes(record)
 (setup/'mods/Weather and Lighting/Weather.esp').write_bytes(record)
+plugins = ['Weather.esp']
+if args.plugin_panel:
+    def plugin(masters):
+        body = hedr + b''.join(struct.pack('<4sH',b'MAST',len(m)+1)+m.encode()+b'\0'+struct.pack('<4sHQ',b'DATA',8,0) for m in masters)
+        return struct.pack('<4sIIIIHH',b'TES4',len(body),0,0,0,15,0)+body
+    for i,name in enumerate(names[1:8]):
+        plugins.append(f'Plugin {i}.esp')
+        (setup/'mods'/name/plugins[-1]).write_bytes(plugin(['FalloutNV.esm']))
+for i,file in enumerate(['game/Data/FalloutNV.esm','game/Data/DeadMoney.esm']+[str(p.relative_to(base)) for name in plugins for p in setup.glob('mods/*/'+name)]):
+    os.utime(base/file,(1600000000+60*i,)*2)
 for profile in ['Everyday','Testing']:
     p=setup/'profiles'/profile
     (p/'modlist.txt').write_text('# Synthetic UI fixture\n'+''.join('+'+n+'\n' for n in reversed(names)))
-    (p/'plugins.txt').write_text('Weather.esp\n')
-    (p/'loadorder.txt').write_text('FalloutNV.esm\nWeather.esp\n')
+    (p/'plugins.txt').write_text(''.join(n+'\n' for n in plugins))
+    (p/'loadorder.txt').write_text('FalloutNV.esm\n'+''.join(n+'\n' for n in plugins))
+    if args.plugin_panel:
+        (p/'plugingroups.txt').write_text(f'|Group of {profile}\nPlugin 2.esp|Group of {profile}\nGone.esp|Group of {profile}\n')
     (p/'initweaks.ini').write_text('')
     (p/'settings.ini').write_text('[General]\nlocal_inis=true\nlocal_saves=true\n')
     (p/'fallout.ini').write_text('[General]\nsLanguage=ENGLISH\n')
     (p/'falloutprefs.ini').write_text('[Display]\niSize W=1280\niSize H=720\n')
 (setup/'categories.dat').write_text('1|Visuals|0|0\n')
+panel_settings = ''
+if args.plugin_panel:
+    # What a tool such as LOOT does for this game: it changes the file times.
+    tool = base/'change-load-order.sh'
+    tool.write_text(f'''#!/bin/sh
+now=$(date +%s)
+for file in "{setup}"/mods/*/*.esp; do echo "$(stat -c %Y "$file") $file"; done |
+    sort -rn | while read -r time file; do now=$((now+60)); touch -d "@$now" "$file"; done
+''')
+    tool.chmod(0o700)
+    panel_settings = f'''[PluginPersistance]
+Bethesda%20Plugin%20Manager\\enabled=true
+[customExecutables]
+size=1
+1\\title=Change load order
+1\\binary={tool}
+1\\workingDirectory={base}
+1\\toolbar=false
+1\\ownicon=false
+1\\hide=false
+1\\useProton=false
+'''
 (setup/'ModOrganizer.ini').write_text(f'''[General]
 gameName=New Vegas
 gamePath={game}
@@ -85,9 +120,7 @@ overwrite_directory={setup}/overwrite
 {'' if args.fresh_layout else 'workspaceView=0'}
 workspaceDestination=mods
 workspaceFilters=false
-[PluginPersistance]
-Bethesda%20Plugin%20Manager\\enabled=true
-''')
+{panel_settings}''')
 for kind in ['config','data','cache','runtime']:
     (base/kind).mkdir()
 (base/'runtime').chmod(0o700)
@@ -137,12 +170,23 @@ if args.installer:
     engine.chmod(0o700)
     env['FLUORINE_CLF3_PATH'] = str(engine)
     env['LD_PRELOAD'] = str(repo/'build/src/tests/libinstaller_smoke_probe.so')
+if args.plugin_panel:
+    env['LD_PRELOAD'] = str(repo/'build/src/tests/libplugin_panel_smoke_probe.so')
+    env['FLUORINE_UI_SMOKE_SETUP'] = str(setup)
 if args.management:
     env['LD_PRELOAD'] = str(repo/'build/src/tests/libmanagement_smoke_probe.so')
 print(base,flush=True)
 with (base/'run.log').open('w') as log:
-    r=subprocess.run([str(bundle/'ModOrganizer-core'),'--multiple','-i',str(setup)],cwd=bundle,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=65)
+    r=subprocess.run([str(bundle/'ModOrganizer-core'),'--multiple','-i',str(setup)],cwd=bundle,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=180 if args.plugin_panel else 65)
 print('exit',r.returncode)
+if args.plugin_panel:
+    if (base/'checks.json').exists():
+        result = json.loads((base/'checks.json').read_text())
+        print(json.dumps(result, indent=2))
+        if r.returncode == 0 and all(c['pass'] for c in result['checks']):
+            sys.exit(0)
+    print((base/'run.log').read_text()[-6000:])
+    sys.exit(1)
 if args.management and r.returncode == 0 and (base/'management-expected.json').is_file():
     env['FLUORINE_UI_SMOKE_RESTORE_MANAGEMENT'] = '1'
     with (base/'restore.log').open('w') as log:

@@ -7,7 +7,9 @@
 
 #include <boost/signals2.hpp>
 
+#include <QAbstractButton>
 #include <QMainWindow>
+#include <QPointer>
 #include <QTreeView>
 
 class MOPanelInterface final : public QObject, public IPanelInterface
@@ -40,7 +42,18 @@ public:
   bool onSelectedOriginsChanged(
       const std::function<void(const QList<QString>&)>& func) override;
 
-  void setPluginState(const QString& name, bool enable) override;
+  void setPluginsEnabled(const QStringList& names, bool enable) override;
+  void setPluginOrder(const QStringList& names) override;
+  void setPluginsLocked(const QStringList& names, bool locked) override;
+  QStringList lockedPlugins() const override;
+
+  void onPluginListChanged(QObject* context,
+                           const std::function<void()>& func) override;
+
+  bool canSort() const override;
+  void sortPlugins() override;
+  void createBackup() override;
+  void restoreBackup() override;
 
 private slots:
   void onModSeparatorCollapsed(const QModelIndex& index);
@@ -52,6 +65,11 @@ private:
   MOBase::IPluginList* m_PluginList;
   QTreeView* m_ModListView;
   QTreeView* m_PluginListView;
+  // the built-in PluginList
+  QAbstractItemModel* m_PluginListModel = nullptr;
+  QPointer<QAbstractButton> m_SortButton;
+  QPointer<QAbstractButton> m_SaveButton;
+  QPointer<QAbstractButton> m_RestoreButton;
 
   SignalPanelActivated m_PanelActivated;
   SignalSelectedOriginsChanged m_SelectedOriginsChanged;

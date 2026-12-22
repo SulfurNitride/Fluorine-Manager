@@ -21,15 +21,13 @@ void RecordFilterProxyModel::setFile(const QString& pluginName)
 
 void RecordFilterProxyModel::setFilterFlags(FilterFlags filterFlags)
 {
-  m_FilterFlags = filterFlags;
   beginFilterChange();
+  m_FilterFlags = filterFlags;
   endFilterChange(QSortFilterProxyModel::Direction::Rows);
 }
 
 void RecordFilterProxyModel::setSourceModel(QAbstractItemModel* sourceModel)
 {
-  emit beginResetModel();
-
   if (const auto oldSource = this->sourceModel()) {
     disconnect(oldSource, nullptr, this, nullptr);
   }
@@ -40,8 +38,6 @@ void RecordFilterProxyModel::setSourceModel(QAbstractItemModel* sourceModel)
           &RecordFilterProxyModel::onSourceDataChanged);
   connect(sourceModel, &QAbstractItemModel::rowsRemoved, this,
           &RecordFilterProxyModel::onSourceRowsRemoved);
-
-  emit endResetModel();
 }
 
 void RecordFilterProxyModel::onSourceDataChanged()

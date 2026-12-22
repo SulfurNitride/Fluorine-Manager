@@ -24,8 +24,9 @@ public:
     CONFLICT_NONE                = 0x0,
     CONFLICT_OVERRIDE            = 0x1,
     CONFLICT_OVERRIDDEN          = 0x2,
-    CONFLICT_ARCHIVE_OVERWRITE   = 0x4,
-    CONFLICT_ARCHIVE_OVERWRITTEN = 0x8,
+    CONFLICT_REDUNDANT           = 0x4,
+    CONFLICT_ARCHIVE_OVERWRITE   = 0x8,
+    CONFLICT_ARCHIVE_OVERWRITTEN = 0x10,
 
     CONFLICT_MIXED         = CONFLICT_OVERRIDE | CONFLICT_OVERRIDDEN,
     CONFLICT_ARCHIVE_MIXED = CONFLICT_ARCHIVE_OVERWRITE | CONFLICT_ARCHIVE_OVERWRITTEN,
@@ -33,16 +34,19 @@ public:
 
   enum EFlag : uint
   {
-    FLAG_NONE        = 0x000,
-    FLAG_PROBLEMATIC = 0x001,
-    FLAG_INFORMATION = 0x002,
-    FLAG_INI         = 0x004,
-    FLAG_BSA         = 0x008,
-    FLAG_MASTER      = 0x010,
-    FLAG_MEDIUM      = 0x020,
-    FLAG_LIGHT       = 0x040,
-    FLAG_BLUEPRINT   = 0x080,
-    FLAG_CLEAN       = 0x100,
+    FLAG_NONE          = 0x000,
+    FLAG_PROBLEMATIC   = 0x001,
+    FLAG_INFORMATION   = 0x002,
+    FLAG_INI           = 0x004,
+    FLAG_BSA           = 0x008,
+    FLAG_MASTER        = 0x010,
+    FLAG_LIGHT         = 0x020,
+    FLAG_OVERLAY       = 0x040,
+    FLAG_CLEAN         = 0x080,
+    FLAG_LOCKED        = 0x100,
+    FLAG_LIGHT_CAPABLE = 0x200,
+    FLAG_MEDIUM        = 0x400,
+    FLAG_BLUEPRINT     = 0x800,
   };
 
   struct FileSystemData
@@ -59,6 +63,14 @@ public:
 
     bool hasIni;
     boost::container::flat_set<QString, MOBase::FileNameComparator> archives;
+
+    // Where the file was read from and what it looked like then. An
+    // incremental refresh compares this against the file system so a plugin
+    // edited outside MO2 (xEdit removing a master, say) is re-parsed instead
+    // of keeping the metadata it had at startup.
+    QString sourcePath;
+    qint64 fileSize = -1;
+    qint64 fileTime = -1;
   };
 
   struct Metadata
@@ -82,11 +94,13 @@ public:
 
   struct State
   {
-    bool enabled;
-    int priority = -1;
+    bool enabled     = false;
+    int priority     = -1;
     QString index;
-    int loadOrder;
+    int loadOrder    = -1;
     QString group;
+    QString notes;
+    bool lockedOrder = false;
 
     bool operator<(const State& other) const { return (loadOrder < other.loadOrder); }
   };
@@ -123,6 +137,37 @@ public:
   [[nodiscard]] bool hasIni() const { return m_FileSystemData.hasIni; }
   void setHasIni(bool hasIni) { m_FileSystemData.hasIni = hasIni; }
   [[nodiscard]] const auto& archives() const { return m_FileSystemData.archives; }
+
+  void setFileStamp(const QString& path, qint64 size, qint64 time)
+  {
+    m_FileSystemData.sourcePath = path;
+    m_FileSystemData.fileSize   = size;
+    m_FileSystemData.fileTime   = time;
+  }
+
+  [[nodiscard]] bool fileStampMatches(const QString& path, qint64 size,
+                                      qint64 time) const
+  {
+    return !m_FileSystemData.sourcePath.isEmpty() &&
+           m_FileSystemData.sourcePath == path && m_FileSystemData.fileSize == size &&
+           m_FileSystemData.fileTime == time;
+  }
+
+  // Drops everything that was read out of the file itself, so the plugin can be
+  // parsed again in place. The load-order state (enabled, priority, group,
+  // notes, lock) lives elsewhere and is deliberately kept.
+  void resetForRescan()
+  {
+    m_FileSystemData.hasIni = false;
+    m_FileSystemData.archives.clear();
+    m_Metadata = Metadata{};
+    m_Conflicts.invalidate();
+    m_RecordsParsed   = false;
+    m_LightCapability = LightCapability::Unknown;
+    m_NewRecordCount  = 0;
+  }
+
+  void clearArchives() { m_FileSystemData.archives.clear(); }
   void addArchive(const QString& archive) { m_FileSystemData.archives.insert(archive); }
 
   [[nodiscard]] const QString& author() const { return m_Metadata.author; }
@@ -147,7 +192,14 @@ public:
   void setHeaderVersion(float value) { m_Metadata.headerVersion = value; }
 
   [[nodiscard]] const auto& masters() const { return m_Metadata.masters; }
-  void addMaster(const QString& master) { m_Metadata.masters.push_back(master); }
+  void addMaster(const QString& master)
+  {
+    // Idempotent: a re-parse (on-demand record parsing) must not duplicate
+    // masters already collected by the initial header-only parse.
+    if (!m_Metadata.masters.contains(master, Qt::CaseInsensitive)) {
+      m_Metadata.masters.push_back(master);
+    }
+  }
 
   [[nodiscard]] bool hasMissingMasters() const
   {
@@ -177,6 +229,10 @@ public:
   void setLoadOrder(int loadOrder) { m_State.loadOrder = loadOrder; }
   [[nodiscard]] const QString& group() const { return m_State.group; }
   void setGroup(const QString& group) { m_State.group = group; }
+  [[nodiscard]] const QString& notes() const { return m_State.notes; }
+  void setNotes(const QString& notes) { m_State.notes = notes; }
+  [[nodiscard]] bool lockedOrder() const { return m_State.lockedOrder; }
+  void setLockedOrder(bool locked) { m_State.lockedOrder = locked; }
 
   [[nodiscard]] EConflictFlag conflictState() const
   {
@@ -213,6 +269,31 @@ public:
 
   void invalidateConflicts() const { m_Conflicts.invalidate(); }
 
+  // Whether this plugin's records have been parsed into the conflict tree.
+  // False when the up-front scan was header-only (conflict management off).
+  [[nodiscard]] bool recordsParsed() const { return m_RecordsParsed; }
+  void setRecordsParsed(bool value)
+  {
+    m_RecordsParsed    = value;
+    m_LightCapability  = LightCapability::Unknown;
+  }
+
+  // Whether the plugin could take the ESL flag, following the classic xEdit
+  // rule: new records must fit in the 0x800-0xFFF FormID range (2048 slots).
+  enum class LightCapability
+  {
+    Unknown,                // records not parsed yet
+    NotCapable,             // more new records than the ESL range can hold
+    CapableWithCompacting,  // fits after renumbering FormIDs (xEdit compact)
+    Capable,                // new FormIDs are already inside the ESL range
+  };
+
+  [[nodiscard]] LightCapability lightCapability() const;
+
+  // Number of records the plugin itself introduces (not overrides); only
+  // meaningful once lightCapability() has been computed.
+  [[nodiscard]] int newRecordCount() const { return m_NewRecordCount; }
+
 private:
   [[nodiscard]] Conflicts doConflictCheck() const;
 
@@ -221,6 +302,9 @@ private:
   Metadata m_Metadata{};
   State m_State;
   mutable MOBase::MemoizedLocked<Conflicts> m_Conflicts;
+  bool m_RecordsParsed = false;
+  mutable LightCapability m_LightCapability = LightCapability::Unknown;
+  mutable int m_NewRecordCount              = 0;
 };
 
 }  // namespace TESData

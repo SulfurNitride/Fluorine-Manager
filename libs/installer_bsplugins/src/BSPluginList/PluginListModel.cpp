@@ -6,7 +6,11 @@
 #include <QMimeData>
 
 #include <algorithm>
+#include <atomic>
+#include <future>
 #include <iterator>
+#include <semaphore>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -14,6 +18,13 @@ namespace BSPluginList
 {
 
 PluginListModel::PluginListModel(TESData::PluginList* plugins) : m_Plugins{plugins} {}
+
+void PluginListModel::clearRoleCaches() const
+{
+  m_ConflictCache.clear();
+  m_FlagsCache.clear();
+  m_TooltipCache.clear();
+}
 
 QModelIndex PluginListModel::index(int row, int column,
                                    [[maybe_unused]] const QModelIndex& parent) const
@@ -42,6 +53,8 @@ Qt::ItemFlags PluginListModel::flags(const QModelIndex& index) const
         result |= Qt::ItemIsEditable;
       result |= Qt::ItemIsUserCheckable;
     }
+    if (index.column() == COL_NOTES)
+      result |= Qt::ItemIsEditable;
     result |= Qt::ItemIsDragEnabled;
     result &= ~Qt::ItemIsDropEnabled;
   } else {
@@ -103,6 +116,9 @@ QVariant PluginListModel::data(const QModelIndex& index, int role) const
     return QVariant::fromValue(plugin);
   }
   case ConflictsIconRole:
+    if (!Settings::instance()->enablePluginConflictManagement()) {
+      return QVariant::fromValue(0u);
+    }
     return conflictData(index);
   case FlagsIconRole:
     return iconData(index);
@@ -111,22 +127,34 @@ QVariant PluginListModel::data(const QModelIndex& index, int role) const
     return m_Plugins->getOriginName(id);
   }
   case OverridingRole: {
+    if (!Settings::instance()->enablePluginConflictManagement()) {
+      return QVariantList();
+    }
     const int id      = index.row();
     const auto plugin = m_Plugins->getPlugin(id);
     return conflictListData(m_Plugins, plugin, &TESData::FileInfo::getPluginOverriding);
   }
   case OverriddenRole: {
+    if (!Settings::instance()->enablePluginConflictManagement()) {
+      return QVariantList();
+    }
     const int id      = index.row();
     const auto plugin = m_Plugins->getPlugin(id);
     return conflictListData(m_Plugins, plugin, &TESData::FileInfo::getPluginOverridden);
   }
   case OverwritingAuxRole: {
+    if (!Settings::instance()->enablePluginConflictManagement()) {
+      return QVariantList();
+    }
     const int id      = index.row();
     const auto plugin = m_Plugins->getPlugin(id);
     return conflictListData(m_Plugins, plugin,
                             &TESData::FileInfo::getPluginOverwritingArchive);
   }
   case OverwrittenAuxRole: {
+    if (!Settings::instance()->enablePluginConflictManagement()) {
+      return QVariantList();
+    }
     const int id      = index.row();
     const auto plugin = m_Plugins->getPlugin(id);
     return conflictListData(m_Plugins, plugin,
@@ -161,6 +189,12 @@ QVariant PluginListModel::displayData(const QModelIndex& index) const
     return plugin->author();
   case COL_DESCRIPTION:
     return plugin->description();
+  case COL_NOTES:
+    return plugin->notes();
+  case COL_RECORDS: {
+    const auto entry = m_Plugins->findEntryByName(plugin->name().toStdString());
+    return entry ? entry->recordCount() : QVariant();
+  }
   default:
     return QVariant();
   }
@@ -226,6 +260,28 @@ QVariant PluginListModel::fontData(const QModelIndex& index) const
     if (plugin && plugin->hasNoRecords()) {
       result.setItalic(true);
     }
+    if (plugin && Settings::instance()->enableTypefaceIndicators()) {
+      const QString& pluginName = plugin->name();
+
+      const bool isEsl = pluginName.endsWith(QLatin1String(".esl"), Qt::CaseInsensitive);
+      const bool isLight = isEsl || plugin->isLightFlagged();
+      const bool isMaster = isEsl ||
+                            pluginName.endsWith(QLatin1String(".esm"), Qt::CaseInsensitive) ||
+                            plugin->isMasterFlagged();
+      if (isLight) {
+        result.setItalic(true);
+      } else if (plugin->isMediumFile()) {
+        // Same convention as MO2's own plugin list: medium is underlined,
+        // blueprint gets extra letter spacing.
+        result.setUnderline(true);
+      }
+      if (isMaster) {
+        result.setBold(true);
+      }
+      if (plugin->isBlueprintFlagged()) {
+        result.setLetterSpacing(QFont::SpacingType::AbsoluteSpacing, 2);
+      }
+    }
   }
 
   return result;
@@ -260,13 +316,19 @@ static QString makeLootTooltip(const MOTools::Loot::Plugin&)
 
 QVariant PluginListModel::tooltipData(const QModelIndex& index) const
 {
-  const int id        = index.row();
-  const auto plugin   = m_Plugins->getPlugin(id);
-  const auto lootInfo = m_Plugins->getLootReport(plugin->name());
+  const int id      = index.row();
+  const int cacheId = id * 16 + index.column();
+  if (m_TooltipCache.contains(cacheId)) {
+    return m_TooltipCache.value(cacheId);
+  }
+
+  const auto plugin = m_Plugins->getPlugin(id);
 
   if (!plugin) {
     return QVariant();
   }
+
+  const auto lootInfo = m_Plugins->getLootReport(plugin->name());
 
   switch (index.column()) {
   case COL_NAME: {
@@ -336,12 +398,30 @@ QVariant PluginListModel::tooltipData(const QModelIndex& index) const
                  "</b>: " + QFileInfo(plugin->name()).baseName() + ".ini";
     }
 
+    if (!plugin->isSmallFile() && !plugin->forceLoaded()) {
+      switch (plugin->lightCapability()) {
+      case TESData::FileInfo::LightCapability::Capable:
+        toolTip += "<br><b>" + tr("ESL capable") + "</b>: " +
+                   tr("the ESL flag can be added without compacting (%1 new records).")
+                       .arg(plugin->newRecordCount());
+        break;
+      case TESData::FileInfo::LightCapability::CapableWithCompacting:
+        toolTip += "<br><b>" + tr("ESL capable") + "</b>: " +
+                   tr("requires compacting %1 new records in xEdit first.")
+                       .arg(plugin->newRecordCount());
+        break;
+      default:
+        break;
+      }
+    }
+
     if (plugin->hasNoRecords()) {
       toolTip +=
           "<br><br>" + tr("This is a dummy plugin. It contains no records and is "
                           "typically used to load a paired archive file.");
     }
 
+    m_TooltipCache.insert(cacheId, toolTip);
     return toolTip;
   }
   case COL_CONFLICTS: {
@@ -349,7 +429,9 @@ QVariant PluginListModel::tooltipData(const QModelIndex& index) const
     using enum TESData::FileInfo::EConflictFlag;
 
     QString toolTip;
-    if ((conflictFlags & CONFLICT_MIXED) == CONFLICT_MIXED) {
+    if (conflictFlags & CONFLICT_REDUNDANT) {
+      toolTip += tr("Totally overwritten records (redundant)");
+    } else if ((conflictFlags & CONFLICT_MIXED) == CONFLICT_MIXED) {
       toolTip += tr("Overrides & has overridden records");
     } else if (conflictFlags & CONFLICT_OVERRIDE) {
       toolTip += tr("Overrides records");
@@ -368,6 +450,7 @@ QVariant PluginListModel::tooltipData(const QModelIndex& index) const
     } else if (conflictFlags & CONFLICT_ARCHIVE_OVERWRITTEN) {
       toolTip += tr("Overwritten by another archive file");
     }
+    m_TooltipCache.insert(cacheId, toolTip);
     return toolTip;
   }
   case COL_FLAGS: {
@@ -432,6 +515,27 @@ QVariant PluginListModel::tooltipData(const QModelIndex& index) const
                  spacing;
     }
 
+    if (!plugin->isSmallFile() && !plugin->forceLoaded()) {
+      switch (plugin->lightCapability()) {
+      case TESData::FileInfo::LightCapability::Capable:
+        toolTip += tr("This plugin could be flagged as ESL without compacting "
+                      "(%1 new records). Flagging it in xEdit frees a load "
+                      "order slot.")
+                       .arg(plugin->newRecordCount()) +
+                   spacing;
+        break;
+      case TESData::FileInfo::LightCapability::CapableWithCompacting:
+        toolTip += tr("This plugin could be flagged as ESL after compacting its "
+                      "FormIDs in xEdit (%1 new records). Compacting invalidates "
+                      "existing save games referencing this plugin.")
+                       .arg(plugin->newRecordCount()) +
+                   spacing;
+        break;
+      default:
+        break;
+      }
+    }
+
     if (plugin->isLightFlagged() && plugin->isMediumFlagged()) {
       toolTip += tr("WARNING: This plugin is both light and medium flagged. This could "
                     "indicate that the file was saved improperly and may have "
@@ -456,6 +560,7 @@ QVariant PluginListModel::tooltipData(const QModelIndex& index) const
       toolTip += lootToolTip;
     }
 
+    m_TooltipCache.insert(cacheId, toolTip);
     return toolTip;
   }
   default:
@@ -465,9 +570,22 @@ QVariant PluginListModel::tooltipData(const QModelIndex& index) const
 
 QVariant PluginListModel::conflictData(const QModelIndex& index) const
 {
+  if (!Settings::instance()->enablePluginConflictManagement()) {
+    return QVariant::fromValue(0u);
+  }
+
   const int id      = index.row();
+  if (m_ConflictCache.contains(id)) {
+    return m_ConflictCache.value(id);
+  }
+
   const auto plugin = m_Plugins->getPlugin(id);
-  return plugin->conflictState();
+  if (!plugin) {
+    return QVariant();
+  }
+  const auto result = QVariant::fromValue(plugin->conflictState());
+  m_ConflictCache.insert(id, result);
+  return result;
 }
 
 static bool isProblematic(const TESData::FileInfo* plugin,
@@ -492,13 +610,18 @@ static bool isProblematic(const TESData::FileInfo* plugin,
 
 QVariant PluginListModel::iconData(const QModelIndex& index) const
 {
-  const int id        = index.row();
-  const auto plugin   = m_Plugins->getPlugin(id);
-  const auto lootInfo = m_Plugins->getLootReport(plugin->name());
+  const int id      = index.row();
+  if (m_FlagsCache.contains(id)) {
+    return m_FlagsCache.value(id);
+  }
+
+  const auto plugin = m_Plugins->getPlugin(id);
 
   if (!plugin) {
     return QVariant();
   }
+
+  const auto lootInfo = m_Plugins->getLootReport(plugin->name());
 
   using enum TESData::FileInfo::EFlag;
   uint flag = 0;
@@ -532,6 +655,19 @@ QVariant PluginListModel::iconData(const QModelIndex& index) const
     flag |= FLAG_LIGHT;
   }
 
+  if (m_Plugins->lightPluginsSupported() && !plugin->isSmallFile() &&
+      !plugin->forceLoaded()) {
+    using enum TESData::FileInfo::LightCapability;
+    const auto capability = plugin->lightCapability();
+    if (capability == Capable || capability == CapableWithCompacting) {
+      flag |= FLAG_LIGHT_CAPABLE;
+    }
+  }
+
+  if (plugin->isOverlayFile()) {
+    flag |= FLAG_OVERLAY;
+  }
+
   if (plugin->isBlueprintFile()) {
     flag |= FLAG_BLUEPRINT;
   }
@@ -540,7 +676,13 @@ QVariant PluginListModel::iconData(const QModelIndex& index) const
     flag |= FLAG_CLEAN;
   }
 
-  return flag;
+  if (plugin->lockedOrder()) {
+    flag |= FLAG_LOCKED;
+  }
+
+  const auto result = QVariant::fromValue(flag);
+  m_FlagsCache.insert(id, result);
+  return result;
 }
 
 QVariant PluginListModel::headerData(int section, Qt::Orientation orientation,
@@ -567,6 +709,10 @@ QVariant PluginListModel::headerData(int section, Qt::Orientation orientation,
         return tr("Author");
       case COL_DESCRIPTION:
         return tr("Description");
+      case COL_NOTES:
+        return tr("Notes");
+      case COL_RECORDS:
+        return tr("Records");
       default:
         return tr("unknown");
       }
@@ -588,10 +734,8 @@ int PluginListModel::columnCount([[maybe_unused]] const QModelIndex& parent) con
 bool PluginListModel::setData(const QModelIndex& index, const QVariant& value, int role)
 {
   if (role == Qt::CheckStateRole) {
-    const int id = index.row();
-    m_Plugins->setEnabled(id, value.toInt() == Qt::Checked);
-    emit dataChanged(this->index(0, 0), this->index(rowCount() - 1, COL_MODINDEX),
-                     {Qt::EditRole, Qt::CheckStateRole});
+    m_Plugins->setEnabled(index.row(), value.toInt() == Qt::Checked);
+    emitListChanged();
     emit pluginStatesChanged({index});
     return true;
   } else if (role == Qt::EditRole) {
@@ -604,10 +748,17 @@ bool PluginListModel::setData(const QModelIndex& index, const QVariant& value, i
           ++destination;
         }
         m_Plugins->moveToPriority({index.row()}, destination);
-        emit dataChanged(this->index(0, 0),
-                         this->index(rowCount() - 1, columnCount() - 1),
-                         {Qt::EditRole, GroupingRole});
+        emitListChanged();
         emit pluginOrderChanged();
+        return true;
+      }
+    } else if (index.column() == COL_NOTES) {
+      const int id = index.row();
+      const auto plugin = m_Plugins->getPlugin(id);
+      if (plugin) {
+        m_Plugins->setNotes(id, value.toString());
+        clearRoleCaches();
+        emit dataChanged(index, index, {Qt::EditRole, Qt::DisplayRole});
         return true;
       }
     }
@@ -651,8 +802,7 @@ bool PluginListModel::dropMimeData(const QMimeData* data, Qt::DropAction action,
 
   PluginListDropInfo dropInfo{data, row, parent, m_Plugins};
   m_Plugins->moveToPriority(dropInfo.sourceRows(), dropInfo.destination());
-  emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
-                   {Qt::DisplayRole, GroupingRole});
+  emitListChanged();
   emit pluginOrderChanged();
 
   return true;
@@ -668,12 +818,15 @@ PluginListModel::groups(std::function<bool(const TESData::FileInfo*)> pred) cons
   for (int priority = 0, count = m_Plugins->pluginCount(); priority < count;
        ++priority) {
     const auto plugin = m_Plugins->getPluginByPriority(priority);
+    if (!plugin) {
+      continue;
+    }
 
     if (pred && !pred(plugin)) {
       continue;
     }
 
-    const auto& group = plugin ? plugin->group() : QString();
+    const auto& group = plugin->group();
     if (group.isEmpty() || group == lastGroup) {
       continue;
     }
@@ -685,7 +838,47 @@ PluginListModel::groups(std::function<bool(const TESData::FileInfo*)> pred) cons
     lastGroup = group;
   }
 
+  for (const auto& group : m_Plugins->knownGroups()) {
+    if (group.isEmpty()) {
+      continue;
+    }
+
+    if (groupSet.insert(group).second) {
+      groups.append(group);
+    }
+  }
+
   return groups;
+}
+
+QString PluginListModel::uniqueGroupName(const QString& name,
+                                         const QString& current) const
+{
+  const QString desired = TESData::PluginList::cleanGroupName(name);
+  if (desired.isEmpty()) {
+    return desired;
+  }
+
+  QStringList taken = groups();
+  taken.removeAll(current);
+  const auto isTaken      = [&taken](const QString& name) {
+    return std::ranges::any_of(taken, [&name](const QString& other) {
+      return other.compare(name, Qt::CaseInsensitive) == 0;
+    });
+  };
+
+  if (!isTaken(desired)) {
+    return desired;
+  }
+
+  for (int suffix = 2; suffix < 1000; ++suffix) {
+    const QString candidate = QStringLiteral("%1 (%2)").arg(desired).arg(suffix);
+    if (!isTaken(candidate)) {
+      return candidate;
+    }
+  }
+
+  return desired;
 }
 
 QStringList PluginListModel::masterGroups() const
@@ -702,56 +895,125 @@ QStringList PluginListModel::regularGroups() const
   });
 }
 
+
+static std::vector<int> rowsOf(const QModelIndexList& indices)
+{
+  std::vector<int> ids;
+  ids.reserve(indices.size());
+  std::ranges::transform(indices, std::back_inserter(ids), &QModelIndex::row);
+  return ids;
+}
+
+// An edit reaches further than the edited rows: enabling a plugin shifts the
+// index of everything below it, and locked plugins push others around.
+void PluginListModel::emitListChanged()
+{
+  clearRoleCaches();
+  if (rowCount() > 0) {
+    emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
+                     {Qt::DisplayRole, Qt::CheckStateRole, GroupingRole,
+                      ConflictsIconRole, FlagsIconRole});
+  }
+}
+
+static void prewarmConflicts(TESData::PluginList* plugins)
+{
+  if (!Settings::instance()->enablePluginConflictManagement()) {
+    return;
+  }
+
+  const int count = plugins->pluginCount();
+
+  std::vector<const TESData::FileInfo*> toWarm;
+  toWarm.reserve(count);
+  for (int i = 0; i < count; ++i) {
+    if (const auto* plugin = plugins->getPlugin(i)) {
+      toWarm.push_back(plugin);
+    }
+  }
+
+  if (toWarm.empty()) {
+    return;
+  }
+
+  // Fixed worker pool over an atomic cursor; spawning one thread per plugin
+  // costs more than the conflict checks themselves on big load orders.
+  const std::size_t workerCount = std::min<std::size_t>(
+      std::max(2U, std::thread::hardware_concurrency()), toWarm.size());
+  std::atomic<std::size_t> next{0};
+
+  std::vector<std::future<void>> workers;
+  workers.reserve(workerCount);
+  for (std::size_t w = 0; w < workerCount; ++w) {
+    workers.push_back(std::async(std::launch::async, [&]() {
+      for (;;) {
+        const std::size_t i = next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= toWarm.size()) {
+          break;
+        }
+        (void)toWarm[i]->conflictState();
+      }
+    }));
+  }
+  for (auto& worker : workers) {
+    worker.wait();
+  }
+}
+
 void PluginListModel::refresh()
 {
-  emit beginResetModel();
-  m_Plugins->refresh();
-  emit endResetModel();
+  reload(false);
 }
 
 void PluginListModel::invalidate()
 {
-  emit beginResetModel();
-  m_Plugins->refresh(true);
-  emit endResetModel();
+  reload(true);
+}
+
+void PluginListModel::reload(bool invalidate)
+{
+  beginResetModel();
+  clearRoleCaches();
+  m_Plugins->refresh(invalidate);
+  prewarmConflicts(m_Plugins);
+  endResetModel();
+}
+
+void PluginListModel::notifyEdited()
+{
+  emitListChanged();
+  emit pluginOrderChanged();
+  emit pluginStatesChanged({});
+}
+
+bool PluginListModel::syncFromCore()
+{
+  switch (m_Plugins->syncFromCore()) {
+  case TESData::PluginList::SyncResult::NeedsRefresh:
+    return false;
+  case TESData::PluginList::SyncResult::Changed:
+    notifyEdited();
+    break;
+  case TESData::PluginList::SyncResult::Unchanged:
+    break;
+  }
+  return true;
 }
 
 void PluginListModel::invalidateConflicts()
 {
-  for (int i = 0, count = m_Plugins->pluginCount(); i < count; ++i) {
-    const auto plugin = m_Plugins->getPlugin(i);
-    plugin->invalidateConflicts();
+  m_ConflictCache.clear();
+  m_TooltipCache.clear();
+
+  const int count = rowCount();
+  for (int i = 0; i < count; ++i) {
+    m_Plugins->getPlugin(i)->invalidateConflicts();
   }
 
-  emit dataChanged(index(0, COL_CONFLICTS), index(rowCount() - 1, COL_CONFLICTS),
-                   {PluginListModel::ConflictsIconRole});
-}
-
-void PluginListModel::movePlugin(const QString& name, [[maybe_unused]] int oldPriority,
-                                 int newPriority)
-{
-  m_Plugins->setPriority(name, newPriority);
-  emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
-                   {Qt::DisplayRole, GroupingRole});
-  emit pluginOrderChanged();
-}
-
-void PluginListModel::changePluginStates(
-    const std::map<QString, MOBase::IPluginList::PluginStates>& infos)
-{
-  QModelIndexList indices;
-  for (auto& [name, state] : infos) {
-    m_Plugins->setState(name, state);
-
-    const auto idx = m_Plugins->getIndex(name);
-    if (idx != -1) {
-      indices.append(index(idx, 0));
-    }
+  if (count > 0) {
+    emit dataChanged(index(0, COL_CONFLICTS), index(count - 1, COL_CONFLICTS),
+                     {PluginListModel::ConflictsIconRole});
   }
-
-  emit dataChanged(index(0, 0), index(rowCount() - 1, COL_MODINDEX),
-                   {Qt::DisplayRole, Qt::CheckStateRole});
-  emit pluginStatesChanged(indices);
 }
 
 void PluginListModel::setEnabledAll(bool enabled)
@@ -770,12 +1032,8 @@ void PluginListModel::setEnabled(const QModelIndexList& indices, bool enabled)
     return;
   }
 
-  std::vector<int> ids;
-  ids.reserve(indices.size());
-  std::ranges::transform(indices, std::back_inserter(ids), [](const QModelIndex& idx) {
-    return idx.row();
-  });
-  m_Plugins->setEnabled(std::move(ids), enabled);
+  m_Plugins->setEnabled(rowsOf(indices), enabled);
+  emitListChanged();
   emit pluginStatesChanged(indices);
 }
 
@@ -786,14 +1044,8 @@ void PluginListModel::sendToPriority(const QModelIndexList& indices, int priorit
     return;
   }
 
-  std::vector<int> ids;
-  ids.reserve(indices.size());
-  std::ranges::transform(indices, std::back_inserter(ids), [](const QModelIndex& idx) {
-    return idx.row();
-  });
-  m_Plugins->moveToPriority(std::move(ids), priority, disjoint);
-  emit dataChanged(index(0, COL_PRIORITY), index(rowCount() - 1, COL_MODINDEX),
-                   {Qt::DisplayRole});
+  m_Plugins->moveToPriority(rowsOf(indices), priority, disjoint);
+  emitListChanged();
   emit pluginOrderChanged();
 }
 
@@ -803,14 +1055,8 @@ void PluginListModel::shiftPluginsPriority(const QModelIndexList& indices, int o
     return;
   }
 
-  std::vector<int> ids;
-  ids.reserve(indices.size());
-  std::ranges::transform(indices, std::back_inserter(ids), [](const QModelIndex& idx) {
-    return idx.row();
-  });
-  m_Plugins->shiftPriority(std::move(ids), offset);
-  emit dataChanged(index(0, COL_PRIORITY), index(rowCount() - 1, COL_MODINDEX),
-                   {Qt::DisplayRole});
+  m_Plugins->shiftPriority(rowsOf(indices), offset);
+  emitListChanged();
   emit pluginOrderChanged();
 }
 
@@ -820,12 +1066,8 @@ void PluginListModel::toggleState(const QModelIndexList& indices)
     return;
   }
 
-  std::vector<int> ids;
-  ids.reserve(indices.size());
-  std::ranges::transform(indices, std::back_inserter(ids), [](const QModelIndex& idx) {
-    return idx.row();
-  });
-  m_Plugins->toggleState(std::move(ids));
+  m_Plugins->toggleState(rowsOf(indices));
+  emitListChanged();
   emit pluginStatesChanged(indices);
 }
 
@@ -835,14 +1077,54 @@ void PluginListModel::setGroup(const QModelIndexList& indices, const QString& gr
     return;
   }
 
-  std::vector<int> ids;
-  ids.reserve(indices.size());
-  std::ranges::transform(indices, std::back_inserter(ids), [](const QModelIndex& idx) {
-    return idx.row();
-  });
-  m_Plugins->setGroup(std::move(ids), group);
-  emit dataChanged(this->index(0, 0), this->index(rowCount() - 1, COL_MODINDEX),
-                   {GroupingRole});
+  m_Plugins->setGroup(rowsOf(indices), group);
+  emitListChanged();
+}
+
+void PluginListModel::renameGroup(const QString& oldGroup, const QString& newGroup)
+{
+  m_Plugins->renameGroup(oldGroup, newGroup);
+  emit groupRenamed(oldGroup, TESData::PluginList::cleanGroupName(newGroup));
+  emitListChanged();
+  emit pluginOrderChanged();
+}
+
+void PluginListModel::removeGroup(const QString& group)
+{
+  m_Plugins->removeGroup(group);
+  emitListChanged();
+  emit pluginOrderChanged();
+}
+
+void PluginListModel::mergeGroup(const QString& fromGroup, const QString& toGroup)
+{
+  m_Plugins->mergeGroup(fromGroup, toGroup);
+  emitListChanged();
+  emit pluginOrderChanged();
+}
+
+void PluginListModel::resetGroupsStructure()
+{
+  m_Plugins->resetGroupsStructure();
+  emitListChanged();
+  emit pluginOrderChanged();
+}
+
+void PluginListModel::cleanEmptyGroups()
+{
+  m_Plugins->cleanEmptyGroups();
+  emitListChanged();
+  emit pluginOrderChanged();
+}
+
+void PluginListModel::lockPlugins(const QModelIndexList& indices, bool locked)
+{
+  if (indices.empty()) {
+    return;
+  }
+
+  m_Plugins->lockPlugins(rowsOf(indices), locked);
+  emitListChanged();
 }
 
 void PluginListModel::sendToGroup(const QModelIndexList& indices, const QString& group,
@@ -860,15 +1142,10 @@ void PluginListModel::sendToGroup(const QModelIndexList& indices, const QString&
   if (destination == -1)
     return;
 
-  std::vector<int> ids;
-  ids.reserve(indices.size());
-  std::ranges::transform(indices, std::back_inserter(ids), [](const QModelIndex& idx) {
-    return idx.row();
-  });
+  const auto ids = rowsOf(indices);
   m_Plugins->setGroup(ids, group);
-  m_Plugins->moveToPriority(std::move(ids), destination);
-  emit dataChanged(index(0, 0), index(rowCount() - 1, columnCount() - 1),
-                   {Qt::DisplayRole, GroupingRole});
+  m_Plugins->moveToPriority(ids, destination);
+  emitListChanged();
   emit pluginOrderChanged();
 }
 

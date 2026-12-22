@@ -1,7 +1,9 @@
 #ifndef BSPLUGINLIST_PLUGINSORTFILTERPROXYMODEL_H
 #define BSPLUGINLIST_PLUGINSORTFILTERPROXYMODEL_H
 
+#include <QList>
 #include <QSortFilterProxyModel>
+#include <QStringList>
 
 namespace BSPluginList
 {
@@ -14,6 +16,7 @@ public:
   void hideForceEnabledFiles(bool doHide);
 
   [[nodiscard]] bool filterMatchesPlugin(const QString& plugin) const;
+  [[nodiscard]] bool hasActiveFilter() const { return !m_CurrentFilter.isEmpty(); }
 
   bool canDropMimeData(const QMimeData* data, Qt::DropAction action, int row,
                        int column, const QModelIndex& parent) const override;
@@ -32,6 +35,10 @@ public slots:
 
 private:
   QString m_CurrentFilter;
+  // The filter text tokenized once, as a list of OR alternatives each holding
+  // the AND keywords it requires. filterAcceptsRow() runs per row on every
+  // change, so the splitting must not happen there.
+  QList<QStringList> m_FilterTerms;
   bool m_HideForceEnabledFiles = false;
 };
 

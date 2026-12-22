@@ -4,6 +4,7 @@
 #include "TESData/PluginList.h"
 
 #include <QAbstractItemModel>
+#include <QHash>
 
 #include <functional>
 
@@ -43,6 +44,8 @@ public:
     COL_HEADERVERSION,
     COL_AUTHOR,
     COL_DESCRIPTION,
+    COL_NOTES,
+    COL_RECORDS,
 
     COL_COUNT
   };
@@ -74,16 +77,25 @@ public:
   [[nodiscard]] QStringList masterGroups() const;
   [[nodiscard]] QStringList regularGroups() const;
 
+  // Groups are identified by their name, so two separators sharing one name are
+  // one group: renaming either renames both. Callers that create or rename a
+  // group pass the requested name through this to keep names distinct. current
+  // is the name of the group being renamed, if any.
+  [[nodiscard]] QString uniqueGroupName(const QString& name,
+                                        const QString& current = {}) const;
+
 public slots:
   void refresh();
 
   void invalidate();
   void invalidateConflicts();
 
-  void movePlugin(const QString& name, int oldPriority, int newPriority);
+  // Follows changes made through the built-in list. Returns false if that needs a
+  // full refresh because plugins were added or removed.
+  bool syncFromCore();
 
-  void
-  changePluginStates(const std::map<QString, MOBase::IPluginList::PluginStates>& infos);
+  // The plugins were edited without going through this model.
+  void notifyEdited();
 
   // enable/disable all plugins
   //
@@ -106,9 +118,18 @@ public slots:
   //
   void toggleState(const QModelIndexList& indices);
 
+  // pin plugins to their current load order index, or release them
+  //
+  void lockPlugins(const QModelIndexList& indices, bool locked);
+
   // assign plugins to a group
   //
   void setGroup(const QModelIndexList& indices, const QString& group);
+  void renameGroup(const QString& oldGroup, const QString& newGroup);
+  void removeGroup(const QString& group);
+  void mergeGroup(const QString& fromGroup, const QString& toGroup);
+  void resetGroupsStructure();
+  void cleanEmptyGroups();
 
   // send plugins to the bottom of a group
   //
@@ -117,8 +138,12 @@ public slots:
 signals:
   void pluginStatesChanged(const QModelIndexList& indices) const;
   void pluginOrderChanged() const;
+  void groupRenamed(const QString& oldGroup, const QString& newGroup) const;
 
 private:
+  void reload(bool invalidate);
+  void emitListChanged();
+  void clearRoleCaches() const;
   [[nodiscard]] QVariant displayData(const QModelIndex& index) const;
   [[nodiscard]] QVariant checkstateData(const QModelIndex& index) const;
   [[nodiscard]] QVariant foregroundData(const QModelIndex& index) const;
@@ -130,6 +155,9 @@ private:
   [[nodiscard]] QVariant iconData(const QModelIndex& index) const;
 
   TESData::PluginList* m_Plugins;
+  mutable QHash<int, QVariant> m_ConflictCache;
+  mutable QHash<int, QVariant> m_FlagsCache;
+  mutable QHash<int, QString> m_TooltipCache;
 };
 
 }  // namespace BSPluginList

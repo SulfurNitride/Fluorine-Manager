@@ -100,6 +100,7 @@ jobs:
               "$BUILD_PYTHON" src/tests/run_workspace_smoke.py --theme "" --registered-alias
               "$BUILD_PYTHON" src/tests/run_workspace_smoke.py --installer
               "$BUILD_PYTHON" src/tests/run_workspace_smoke.py --management
+              "$BUILD_PYTHON" src/tests/run_workspace_smoke.py --plugin-panel
             '
 
       - name: Upload native UI checks

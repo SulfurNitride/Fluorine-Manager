@@ -7,10 +7,16 @@
 #include "PluginSortFilterProxyModel.h"
 #include "TESData/PluginList.h"
 
+#include <QMetaObject>
+#include <QSet>
 #include <QSortFilterProxyModel>
+#include <QStringList>
 #include <QWidget>
 
+#include <optional>
+
 class Ui_PluginsWidget;
+class QTimer;
 
 namespace BSPluginList
 {
@@ -59,30 +65,46 @@ private slots:
   void on_pluginList_openOriginExplorer(const QModelIndex& index);
   void on_espFilterEdit_textChanged(const QString& filter);
   void on_sortButton_clicked();
+  void resetGroups();
+  void cleanGroups();
   void on_restoreButton_clicked();
   void on_saveButton_clicked();
 
 private:
+  void updateGroupActionVisibility();
+  void applyGroupingSetting();
+  void applyConflictManagementSetting();
+  void saveScrollPosition() const;
+  void restoreScrollPosition();
+  void refreshPluginList(bool invalidate = false);
+  void syncPluginList();
+  [[nodiscard]] bool selectedSingleGroup(QString* groupName = nullptr) const;
+  void renameSelectedGroup();
+  void removeSelectedGroup();
+  void mergeSelectedGroup();
   [[nodiscard]] QMenu* listOptionsMenu();
   void saveState();
   void restoreState();
+  void saveExpandState();
+  void updateSortButton();
 
-  void onModStateChanged(const std::map<QString, MOBase::IModList::ModStates>& mods);
-  bool onAboutToRun(const QString& binary);
-  void onFinishedRun(const QString& binary, unsigned int exitCode);
-  void onSettingChanged(const QString& key, const QVariant& oldValue,
-                        const QVariant& newValue);
-  void checkLoadOrderChanged(const QString& binaryName);
-  void importLootGroups();
+  void onAboutToRun();
+  void onFinishedRun(const QString& binary);
+  void onSettingChanged(const QString& key);
+  void checkLoadOrderChanged();
+  [[nodiscard]] QStringList pluginOrder() const;
+  [[nodiscard]] bool confirmMassOperation(const QString& text) const;
 
-  // HACK: Attempt to keep our custom plugin list synchronized with the built-in panel
-  void synchronizePluginLists(MOBase::IOrganizer* organizer);
+  // Keeps the panel up to date with the built-in plugin list
+  void followPluginList();
 
   Ui_PluginsWidget* ui;
 
   QMenu* optionsMenu           = nullptr;
   QAction* toggleForceEnabled  = nullptr;
   QAction* toggleIgnoreMasters = nullptr;
+  QAction* resetGroupsAction   = nullptr;
+  QAction* cleanGroupsAction   = nullptr;
 
   TESData::PluginList* m_PluginList       = nullptr;
   PluginListModel* m_PluginListModel      = nullptr;
@@ -92,10 +114,30 @@ private:
 
   MOBase::IOrganizer* m_Organizer;
 
-  bool m_DidUpdateMasterList   = false;
-  bool m_OrganizerRefreshing   = false;
-  bool m_IsRunningApp          = false;
-  bool m_ExternalStatesChanged = false;
+  struct LoadOrder
+  {
+    QStringList order;
+    QSet<QString> active;  // lower case
+  };
+  // The load order when the running application was started
+  std::optional<LoadOrder> m_BeforeRun;
+  // Set between the end of an application and the refresh that follows
+  QString m_FinishedBinary;
+
+  bool m_DidInitialRefresh      = false;
+  bool m_RestoringExpandState   = false;
+  // The plugin info dialog holds raw pointers into the conflict tree, which a
+  // refresh tears down and rebuilds. Refreshes are held back while it is up.
+  bool m_PluginInfoOpen         = false;
+  bool m_RefreshDeferred        = false;
+  int m_PendingScrollPosition  = -1;
+  QTimer* m_RefreshTimer       = nullptr;
+  QTimer* m_SyncTimer          = nullptr;
+  QTimer* m_WriteTimer         = nullptr;
+  // "Expand all" emits one signal per group and each save walks the whole
+  // model; coalesce them into a single write.
+  QTimer* m_ExpandStateTimer   = nullptr;
+  QMetaObject::Connection m_ViewSelectionChangedConnection;
 };
 
 }  // namespace BSPluginList
