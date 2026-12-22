@@ -529,8 +529,18 @@ void FomodInstallerDialog::restoreTrackedSelections(const QByteArray& snapshot)
     return indexFallback;
   };
 
+  // Record each page's visibility as we walk forward, just as normal navigation
+  // does, so conditions on later pages don't have to re-evaluate earlier ones.
+  const auto originalPageVisible = m_PageVisible;
+  ON_BLOCK_EXIT([&]() {
+    m_PageVisible = originalPageVisible;
+  });
+  m_PageVisible.clear();
+
   const int originalPage = ui->stepsStack->currentIndex();
   for (int pageIndex = 0; pageIndex < ui->stepsStack->count(); ++pageIndex) {
+    m_PageVisible.push_back(testVisible(pageIndex));
+
     QWidget* page = ui->stepsStack->widget(pageIndex);
     ui->stepsStack->setCurrentIndex(pageIndex);
     displayCurrentPage();
@@ -612,6 +622,7 @@ void FomodInstallerDialog::restoreTrackedSelections(const QByteArray& snapshot)
     displayCurrentPage();
   }
 
+  m_PageVisible = originalPageVisible;
   if (originalPage >= 0 && originalPage < ui->stepsStack->count()) {
     ui->stepsStack->setCurrentIndex(originalPage);
     displayCurrentPage();
@@ -1706,6 +1717,17 @@ std::pair<bool, QString> FomodInstallerDialog::testCondition(int maxIndex,
   // FIXME Review this and see if we can store the visible and evaluated variables for
   // each page and cache like that. This would make me happier (if no one else) about
   // the results of doing 'previous' and changing a flag to 'unset'.
+
+  // A page's visibility can depend on flags from every earlier page. Resolve the
+  // pages not visited yet in order, so each one only looks at cached results;
+  // recursing without the cache doubles the work with every conditional page.
+  const auto knownPages = m_PageVisible.size();
+  ON_BLOCK_EXIT([&]() {
+    m_PageVisible.resize(knownPages);
+  });
+  while (static_cast<int>(m_PageVisible.size()) < maxIndex) {
+    m_PageVisible.push_back(testVisible(static_cast<int>(m_PageVisible.size())));
+  }
 
   // iterate through all enabled condition flags on all activated controls on
   // all visible pages if one of them matches the condition, taking the most

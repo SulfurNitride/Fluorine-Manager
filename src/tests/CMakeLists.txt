@@ -314,6 +314,28 @@ target_link_libraries(test_fomodpaths PRIVATE
 )
 add_test(NAME test_fomodpaths COMMAND test_fomodpaths)
 
+# The real wizard dialog, including restoring choices for a FOMOD review.
+file(GLOB FOMOD_DIALOG_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.cpp
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.h
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.ui
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.qrc)
+add_executable(test_fomoddialog EXCLUDE_FROM_ALL
+    test_fomoddialog.cpp ${FOMOD_DIALOG_SOURCES})
+set_target_properties(test_fomoddialog PROPERTIES
+    AUTOMOC ON AUTOUIC ON AUTORCC ON
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_fomoddialog PRIVATE
+    "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase")
+set_property(TARGET test_fomoddialog APPEND PROPERTY AUTOMOC_MOC_OPTIONS
+    "-I${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase")
+target_include_directories(test_fomoddialog PRIVATE
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src)
+target_link_libraries(test_fomoddialog PRIVATE
+    mo2::uibase Qt6::Widgets GTest::gtest)
+add_test(NAME test_fomoddialog COMMAND test_fomoddialog)
+set_tests_properties(test_fomoddialog PROPERTIES TIMEOUT 30)
+
 add_executable(test_registry_ini EXCLUDE_FROM_ALL test_registry_ini.cpp)
 set_target_properties(test_registry_ini PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
 target_compile_options(test_registry_ini PRIVATE
@@ -1274,7 +1296,7 @@ add_custom_target(fluorine-tests
             test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
             test_conflict_sorting test_launch_environment test_audioruntime
             test_plugincompatibility test_pefileutils test_peversion test_hostprocessenvironment test_windowsprograms test_curatedguide
-            test_metainiutils test_fomoddependency test_fomodpaths test_registry_ini test_persistentcookiejar test_fluorineupdater
+            test_metainiutils test_fomoddependency test_fomodpaths test_fomoddialog test_registry_ini test_persistentcookiejar test_fluorineupdater
             test_vfs_backend
             test_fluorineconfigownership
             test_prefixsymlinks

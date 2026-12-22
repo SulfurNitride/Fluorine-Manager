@@ -473,7 +473,9 @@ private:
 
   FileDescriptorList m_RequiredFiles;
   std::vector<ConditionalInstall> m_ConditionalInstalls;
-  std::vector<bool> m_PageVisible;
+  // Visibility of the pages up to the current one. Mutable because condition tests
+  // temporarily extend it to cover pages which haven't been visited yet.
+  mutable std::vector<bool> m_PageVisible;
 
   std::function<MOBase::IPluginList::PluginStates(const QString&)> m_FileCheck;
 
