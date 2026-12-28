@@ -101,24 +101,33 @@ pub fn list_files_from_header(bsa_path: &Path) -> Result<Option<Vec<BsaFileEntry
         counts.push(u32_at(&block, entry + 8)? as usize);
     }
 
-    let mut names = block
-        .get(at(file_names)..)
-        .context("BSA file name block is truncated")?
-        .split(|&byte| byte == 0);
     let mut cursor = at(file_entries);
-    let mut files = Vec::with_capacity(file_count);
+    let mut directories = Vec::with_capacity(directory_count);
+    let mut unterminated_name = false;
     for count in counts {
         // bzstring: length byte (including the terminator), then the bytes.
         let length = *block.get(cursor).context("BSA directory name is truncated")? as usize;
-        if length == 0 {
-            bail!("BSA directory name has no terminator");
-        }
+        // The "Invalidation.bsa" that MO2 creates has a folder without a name,
+        // not even a terminator.
+        unterminated_name |= length == 0;
         let raw = block
-            .get(cursor + 1..cursor + length)
+            .get(cursor + 1..cursor + length.max(1))
             .context("BSA directory name is truncated")?;
-        let directory = String::from_utf8_lossy(raw);
+        directories.push((String::from_utf8_lossy(raw), count));
         cursor += 1 + length + FILE_ENTRY_SIZE * count;
+    }
+    // That archive's header also counts more bytes of folder names than there
+    // are. The file names always follow the last directory record.
+    if cursor != at(file_names) && !(unterminated_name && cursor < at(file_names)) {
+        bail!("BSA directory records do not match the header's name lengths");
+    }
 
+    let mut names = block
+        .get(cursor..)
+        .context("BSA file name block is truncated")?
+        .split(|&byte| byte == 0);
+    let mut files = Vec::with_capacity(file_count);
+    for (directory, count) in directories {
         for _ in 0..count {
             let name = names.next().context("BSA file name block is too short")?;
             let file_name = String::from_utf8_lossy(name);
@@ -130,9 +139,6 @@ pub fn list_files_from_header(bsa_path: &Path) -> Result<Option<Vec<BsaFileEntry
             };
             files.push(BsaFileEntry { path: full_path });
         }
-    }
-    if cursor != at(file_names) {
-        bail!("BSA directory records do not match the header's name lengths");
     }
 
     debug!(

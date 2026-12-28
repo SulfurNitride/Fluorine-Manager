@@ -1266,6 +1266,123 @@ TEST(VfsCatalog, CatalogsBsaAndBa2MembersWithoutContentHashes)
   EXPECT_TRUE(repaired.archive_member_index->mightContain(
       "textures/grass/test.dds"));
 }
+TEST(VfsCatalog, ListsInvalidationArchivesAndRetriesOldFailures)
+{
+  TempRoot temp;
+  const fs::path data = temp.path() / "Data";
+  const fs::path overwrite = temp.path() / "overwrite";
+  fs::create_directories(data);
+  fs::create_directories(overwrite);
+
+  // What MO2 creates for archive invalidation: one folder without a name.
+  constexpr unsigned char dummy[] = {
+      'B', 'S', 'A', 0, 0x68, 0, 0, 0, 0x24, 0, 0, 0, 0x03, 0, 0, 0,
+      1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x0a, 0, 0, 0,
+      2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+      0x3e, 0, 0, 0, 0, 0xf9, 0xed, 0x05, 0x64, 0xfd, 0xc6, 0x50, 0x8e, 0, 0, 0,
+      0, 0x52, 0, 0, 0, 'd', 'u', 'm', 'm', 'y', '.', 'd', 'd', 's', 0, 0,
+      0, 0, 0};
+  writeFile(data / "Fallout - Invalidation.bsa",
+            std::string(reinterpret_cast<const char*>(dummy), sizeof(dummy)));
+
+  VfsCatalog catalog(temp.path() / "catalog.sqlite");
+  VfsCatalogProgress progress;
+  const auto launch = [&] {
+    return catalog.reconcileAndBuild(
+        data.string(), {}, overwrite.string(), true,
+        [&](const VfsCatalogProgress& value) { progress = value; });
+  };
+  const auto first = launch();
+  EXPECT_EQ(progress.archive_errors, 0u);
+  ASSERT_NE(first.archive_member_index, nullptr);
+  EXPECT_TRUE(first.archive_member_index->complete());
+  EXPECT_EQ(first.archive_member_index->memberCount(), 1u);
+  EXPECT_TRUE(first.archive_member_index->mightContain("dummy.dds"));
+
+  // Earlier versions stored an error for it.
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open((temp.path() / "catalog.sqlite").c_str(), &db),
+            SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db,
+                         "UPDATE archive_catalogs SET error='failed',member_count=0;"
+                         "DELETE FROM archive_members;"
+                         "DELETE FROM archive_membership_cache;"
+                         "DELETE FROM catalog_meta WHERE key='archive_reader';",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  sqlite3_close(db);
+  const auto retried = launch();
+  EXPECT_EQ(progress.archives_indexed, 1u);
+  EXPECT_EQ(progress.archive_errors, 0u);
+  EXPECT_TRUE(retried.archive_member_index->complete());
+  launch();
+  EXPECT_EQ(progress.archives_indexed, 0u);
+  EXPECT_EQ(progress.archive_membership_cache_hits, 1u);
+}
+
+TEST(VfsCatalog, ForgetsArchivesThatWereNotUsedForManyLaunches)
+{
+  TempRoot temp;
+  const fs::path data = temp.path() / "Data";
+  const fs::path mod = temp.path() / "Mod";
+  const fs::path overwrite = temp.path() / "overwrite";
+  fs::create_directories(data);
+  fs::create_directories(mod);
+  fs::create_directories(overwrite);
+  const fs::path fixtures =
+      fs::path(FLUORINE_TEST_SOURCE_DIR) / "libs/libbsarch/examples";
+  ASSERT_TRUE(fs::copy_file(fixtures / "test_read.bsa", data / "Kept.bsa"));
+  ASSERT_TRUE(fs::copy_file(fixtures / "test_read.ba2", mod / "Mod.ba2"));
+
+  VfsCatalog catalog(temp.path() / "catalog.sqlite");
+  VfsCatalogProgress progress;
+  const auto launch = [&](bool enabled) {
+    std::vector<std::pair<std::string, std::string>> mods;
+    if (enabled) mods.emplace_back("Mod", mod.string());
+    return catalog.reconcileAndBuild(
+        data.string(), mods, overwrite.string(), true,
+        [&](const VfsCatalogProgress& value) { progress = value; });
+  };
+  const auto listedArchives = [&] {
+    sqlite3* db = nullptr;
+    EXPECT_EQ(sqlite3_open((temp.path() / "catalog.sqlite").c_str(), &db),
+              SQLITE_OK);
+    sqlite3_stmt* statement = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(
+                  db,
+                  "SELECT (SELECT COUNT(*) FROM archive_catalogs),"
+                  " (SELECT COUNT(DISTINCT digest) FROM archive_members);",
+                  -1, &statement, nullptr),
+              SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(statement), SQLITE_ROW);
+    const std::pair<int, int> counts{sqlite3_column_int(statement, 0),
+                                     sqlite3_column_int(statement, 1)};
+    sqlite3_finalize(statement);
+    sqlite3_close(db);
+    return counts;
+  };
+
+  launch(true);
+  EXPECT_EQ(progress.archives_indexed, 2u);
+
+  // A mod that is disabled for a short while keeps its list.
+  for (int i = 0; i < 10; ++i) launch(false);
+  EXPECT_EQ(listedArchives(), (std::pair{2, 2}));
+  launch(true);
+  EXPECT_EQ(progress.archives_indexed, 0u);
+  EXPECT_EQ(progress.archives_reused, 2u);
+
+  for (int i = 0; i < 30; ++i) launch(false);
+  EXPECT_EQ(listedArchives(), (std::pair{1, 1}));
+  EXPECT_EQ(progress.archives_indexed, 0u);
+
+  // It is simply listed again when it comes back.
+  const auto restored = launch(true);
+  EXPECT_EQ(progress.archives_indexed, 1u);
+  ASSERT_NE(restored.archive_member_index, nullptr);
+  EXPECT_TRUE(restored.archive_member_index->complete());
+  EXPECT_EQ(restored.archive_member_index->archiveCount(), 2u);
+}
 #endif
 
 TEST(VfsCatalog, MerkleRootsTrackContentAndPriorityIndependently)

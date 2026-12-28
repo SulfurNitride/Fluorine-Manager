@@ -1,5 +1,6 @@
 #include "vfs/vfsindex.h"
 
+#include <cctype>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -333,6 +334,48 @@ TEST(VfsIndex, PublishesAndValidatesCompleteWineGeneration)
             kVfsIndexApplicationId);
   EXPECT_EQ(scalarInt(publication.database_path, "PRAGMA user_version;"),
             kVfsIndexSchemaVersion);
+}
+
+TEST(VfsIndex, PublishesEveryFileOfADeepTreeInOrder)
+{
+  Sample sample;
+  std::vector<std::string> expected;
+  for (int i = 0; i < 1200; ++i) {
+    // files at every depth, in folders of very different sizes
+    std::vector<std::string> path;
+    for (int depth = 0; depth < i % 8; ++depth) {
+      path.push_back("Folder" + std::to_string(i % (depth + 2)));
+    }
+    path.push_back("File" + std::to_string(i) + ".nif");
+    std::string normalized;
+    for (const auto& part : path) {
+      if (!normalized.empty()) normalized += '/';
+      normalized += part;
+    }
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    sample.tree.root.insertFile(path, (sample.mod / normalized).string(), 1, {},
+                                "Example", false, 0644);
+    ++sample.tree.file_count;
+    expected.push_back(normalized);
+  }
+  const auto publication = sample.publish();
+  ASSERT_TRUE(publication.success) << publication.error;
+  const auto validation = VfsIndexValidator::validate(publication.locator_path);
+  ASSERT_TRUE(validation) << validation.error;
+
+  std::vector<std::string> published;
+  for (const auto& file : validation.index->files) {
+    if (file.normalized_path.ends_with(".nif")) {
+      published.push_back(file.normalized_path);
+    }
+  }
+  std::sort(expected.begin(), expected.end());
+  EXPECT_EQ(published, expected);
+
+  const auto reused = sample.publish();
+  ASSERT_TRUE(reused.success) << reused.error;
+  EXPECT_TRUE(reused.reused_existing);
 }
 
 TEST(VfsIndex, TranslatesNativeWindowsAndWinePaths)

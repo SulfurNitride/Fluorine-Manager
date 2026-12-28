@@ -43,6 +43,19 @@ namespace fs = std::filesystem;
 // v7 drops st_dev from archive identities (see archiveIdentity), so manifests
 // keyed by the old identity are cleared instead of accumulating.
 constexpr int kSchemaVersion = 7;
+
+// Increased when more kinds of archives can be listed, so that the ones that
+// failed before are tried again.
+constexpr int kArchiveReaderVersion = 2;
+
+// File lists of archives that no launch has needed for this many generations
+// are deleted. An archive's identity changes whenever the file does, so lists
+// would otherwise pile up forever. At most this many files are deleted per
+// launch, to keep it from being noticeable.
+constexpr int64_t kArchiveListGenerations = 20;
+constexpr int64_t kArchiveListDeleteLimit = 100000;
+// Archive membership filters to keep, one for each set of archives.
+constexpr int kArchiveMembershipCaches = 8;
 constexpr size_t kHashBufferSize = 1024 * 1024;
 constexpr size_t kMaximumArchiveMembershipCacheBytes = 256 * 1024 * 1024;
 
@@ -466,9 +479,13 @@ struct ScannedEntry
   bool is_directory = false;
 };
 
+using CachedCatalogFiles = std::unordered_map<std::string, CachedCatalogFile>;
+
 struct ScannedRoot
 {
   std::vector<ScannedEntry> entries;
+  // The root's rows from the previous catalog generation, if they were loaded.
+  std::optional<CachedCatalogFiles> cached;
   std::exception_ptr error;
   bool done = false;
 };
@@ -477,6 +494,47 @@ struct ScannedRoot
 {
   throw std::runtime_error("Unable to complete scan of VFS provider " + root +
                            ": " + std::strerror(error));
+}
+
+constexpr const char* kLoadRootFilesSql =
+    "SELECT normalized_path,device,inode,size,mode,mtime_ns,ctime_ns,blake3"
+    " FROM catalog_files WHERE root_key=?1;";
+
+// Loads the previous generation's rows of a root. The statement must have been
+// prepared from kLoadRootFilesSql.
+CachedCatalogFiles loadCachedFiles(sqlite3* db, sqlite3_stmt* statement,
+                                   const std::string& rootKey,
+                                   std::stop_token stop_token)
+{
+  CachedCatalogFiles files;
+  sqlite3_reset(statement);
+  sqlite3_clear_bindings(statement);
+  bindText(db, statement, 1, rootKey);
+  int status = SQLITE_ROW;
+  while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
+    throwIfCancelled(stop_token);
+    const auto* normalized =
+        reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
+    if (normalized == nullptr) continue;
+    CachedCatalogFile cached;
+    cached.device = sqlite3_column_int64(statement, 1);
+    cached.inode = sqlite3_column_int64(statement, 2);
+    cached.size = sqlite3_column_int64(statement, 3);
+    cached.mode = sqlite3_column_int64(statement, 4);
+    cached.mtime_ns = sqlite3_column_int64(statement, 5);
+    cached.ctime_ns = sqlite3_column_int64(statement, 6);
+    const void* digest = sqlite3_column_blob(statement, 7);
+    const int bytes = sqlite3_column_bytes(statement, 7);
+    cached.has_digest =
+        digest != nullptr && bytes == static_cast<int>(cached.digest.size());
+    if (cached.has_digest) {
+      std::memcpy(cached.digest.data(), digest, cached.digest.size());
+    }
+    files.emplace(normalized, cached);
+  }
+  if (status != SQLITE_DONE) throwDb(db, "Loading catalog files");
+  sqlite3_reset(statement);
+  return files;
 }
 
 // Walks one directory by descriptor. Names are resolved against the parent
@@ -564,8 +622,12 @@ void scanProviderDirectory(int descriptor, const std::string& rootPath,
 class ProviderScanner
 {
 public:
-  ProviderScanner(const std::vector<Root>& roots, std::stop_token stop_token)
-      : m_roots(roots), m_results(roots.size()), m_stop_token(stop_token)
+  // The database's write lock must be held by the caller, so that the rows the
+  // workers read are the ones the caller would.
+  ProviderScanner(const std::vector<Root>& roots, const fs::path& database_path,
+                  std::stop_token stop_token)
+      : m_roots(roots), m_database_path(database_path),
+        m_results(roots.size()), m_stop_token(stop_token)
   {
     const unsigned int hardware =
         std::max(1u, std::thread::hardware_concurrency());
@@ -590,8 +652,8 @@ public:
   ProviderScanner& operator=(const ProviderScanner&) = delete;
 
   // Blocks until root `index` is scanned, then hands its entries over. A scan
-  // error is rethrown here, when the caller reaches that provider.
-  std::vector<ScannedEntry> take(std::size_t index)
+  // error is left in the result, for when the caller reaches that provider.
+  ScannedRoot take(std::size_t index)
   {
     std::unique_lock lock(m_mutex);
     while (!m_results[index].done) {
@@ -604,8 +666,7 @@ public:
     m_consumed = index + 1;
     lock.unlock();
     m_condition.notify_all();
-    if (result.error != nullptr) std::rethrow_exception(result.error);
-    return std::move(result.entries);
+    return result;
   }
 
 private:
@@ -613,6 +674,24 @@ private:
 
   void run()
   {
+    // Each worker reads with its own connection. Without one, the caller loads
+    // the rows itself.
+    DbPtr db;
+    StmtPtr loadRootFiles;
+    sqlite3* raw = nullptr;
+    const int opened =
+        sqlite3_open_v2(m_database_path.c_str(), &raw,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
+    db.reset(raw);
+    if (opened == SQLITE_OK) {
+      try {
+        exec(db.get(), "PRAGMA mmap_size=1073741824;");
+        loadRootFiles = prepare(db.get(), kLoadRootFilesSql);
+      } catch (const std::exception&) {
+        loadRootFiles.reset();
+      }
+    }
+
     for (;;) {
       std::size_t index = 0;
       {
@@ -630,6 +709,14 @@ private:
       } catch (...) {
         result.entries.clear();
         result.error = std::current_exception();
+      }
+      if (loadRootFiles && result.error == nullptr) {
+        try {
+          result.cached = loadCachedFiles(db.get(), loadRootFiles.get(),
+                                          m_roots[index].key, m_stop_token);
+        } catch (const std::exception&) {
+          result.cached.reset();
+        }
       }
       result.done = true;
       {
@@ -693,6 +780,7 @@ private:
   }
 
   const std::vector<Root>& m_roots;
+  const fs::path m_database_path;
   std::vector<ScannedRoot> m_results;
   std::stop_token m_stop_token;
   std::vector<std::thread> m_workers;
@@ -948,6 +1036,9 @@ void initializeSchema(sqlite3* db)
        " archive_count INTEGER NOT NULL,member_count INTEGER NOT NULL,"
        " bits BLOB NOT NULL,bits_digest BLOB NOT NULL);");
   exec(db,
+       "CREATE TABLE IF NOT EXISTS archive_last_used("
+       " digest BLOB PRIMARY KEY,generation INTEGER NOT NULL) WITHOUT ROWID;");
+  exec(db,
        "CREATE TEMP TABLE IF NOT EXISTS catalog_seen("
        " root_key TEXT NOT NULL, normalized_path TEXT NOT NULL,"
        " PRIMARY KEY(root_key,normalized_path)) WITHOUT ROWID;");
@@ -991,6 +1082,110 @@ int64_t nextGeneration(sqlite3* db)
   return sqlite3_column_int64(stmt.get(), 0);
 }
 
+// Forgets the archives an older version failed to list.
+void retryFailedArchives(sqlite3* db)
+{
+  auto update = prepare(db,
+      "INSERT INTO catalog_meta(key,value) VALUES('archive_reader',?1)"
+      " ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+      " WHERE value<>excluded.value;");
+  sqlite3_bind_int(update.get(), 1, kArchiveReaderVersion);
+  if (sqlite3_step(update.get()) != SQLITE_DONE) {
+    throwDb(db, "Writing archive reader version");
+  }
+  if (sqlite3_changes(db) != 0) {
+    exec(db, "DELETE FROM archive_catalogs WHERE error<>'';");
+  }
+}
+
+// Deletes the file lists of archives that haven't been part of a launch for a
+// while, see kArchiveListGenerations.
+void pruneArchiveLists(sqlite3* db,
+                       const std::map<VfsDigest, std::string>& archives,
+                       int64_t generation, std::stop_token stop_token)
+{
+  auto use = prepare(db,
+      "INSERT INTO archive_last_used(digest,generation) VALUES(?1,?2)"
+      " ON CONFLICT(digest) DO UPDATE SET generation=excluded.generation"
+      // not worth a write every time
+      " WHERE generation<excluded.generation-4;");
+  for (const auto& [digest, path] : archives) {
+    throwIfCancelled(stop_token);
+    sqlite3_reset(use.get());
+    sqlite3_clear_bindings(use.get());
+    bindDigest(db, use.get(), 1, digest);
+    sqlite3_bind_int64(use.get(), 2, generation);
+    if (sqlite3_step(use.get()) != SQLITE_DONE) {
+      throwDb(db, "Recording archive use");
+    }
+  }
+
+  // Lists from before this was recorded count as used now.
+  auto adopt = prepare(db,
+      "INSERT OR IGNORE INTO archive_last_used(digest,generation)"
+      " SELECT digest,?1 FROM archive_catalogs;");
+  sqlite3_bind_int64(adopt.get(), 1, generation);
+  if (sqlite3_step(adopt.get()) != SQLITE_DONE) {
+    throwDb(db, "Recording archive use");
+  }
+
+  std::vector<VfsDigest> unused;
+  {
+    auto find = prepare(db,
+        "SELECT used.digest,IFNULL(list.member_count,0)"
+        " FROM archive_last_used AS used"
+        " LEFT JOIN archive_catalogs AS list ON list.digest=used.digest"
+        " WHERE used.generation<?1 ORDER BY used.generation;");
+    sqlite3_bind_int64(find.get(), 1, generation - kArchiveListGenerations);
+    int64_t members = 0;
+    while (members < kArchiveListDeleteLimit &&
+           sqlite3_step(find.get()) == SQLITE_ROW) {
+      VfsDigest digest{};
+      const void* blob = sqlite3_column_blob(find.get(), 0);
+      if (blob == nullptr || sqlite3_column_bytes(find.get(), 0) !=
+                                 static_cast<int>(digest.size())) {
+        continue;
+      }
+      std::memcpy(digest.data(), blob, digest.size());
+      if (archives.contains(digest)) continue;
+      members += sqlite3_column_int64(find.get(), 1);
+      unused.push_back(digest);
+    }
+  }
+  for (const char* sql : {"DELETE FROM archive_members WHERE digest=?1;",
+                          "DELETE FROM archive_catalogs WHERE digest=?1;",
+                          "DELETE FROM archive_last_used WHERE digest=?1;"}) {
+    auto remove = prepare(db, sql);
+    for (const VfsDigest& digest : unused) {
+      throwIfCancelled(stop_token);
+      sqlite3_reset(remove.get());
+      sqlite3_clear_bindings(remove.get());
+      bindDigest(db, remove.get(), 1, digest);
+      if (sqlite3_step(remove.get()) != SQLITE_DONE) {
+        throwDb(db, "Removing unused archive list");
+      }
+    }
+  }
+}
+
+// Returns the space of deleted rows to the file system once more than half of
+// a large catalog is unused. Must be called outside of a transaction.
+void compactCatalog(sqlite3* db)
+{
+  const auto value = [&](const char* sql) -> int64_t {
+    auto statement = prepare(db, sql);
+    return sqlite3_step(statement.get()) == SQLITE_ROW
+               ? sqlite3_column_int64(statement.get(), 0)
+               : 0;
+  };
+  const int64_t unused = value("PRAGMA freelist_count;");
+  if (unused * value("PRAGMA page_size;") >= 64 * 1024 * 1024 &&
+      unused > value("PRAGMA page_count;") / 2) {
+    // Only saves space, so a full disk or another connection isn't an error.
+    sqlite3_exec(db, "VACUUM;", nullptr, nullptr, nullptr);
+  }
+}
+
 std::shared_ptr<const VfsArchiveMemberIndex> reconcileArchiveManifests(
     sqlite3* db,
     const std::map<VfsDigest, std::string>& archive_candidates,
@@ -999,6 +1194,7 @@ std::shared_ptr<const VfsArchiveMemberIndex> reconcileArchiveManifests(
     std::stop_token stop_token)
 {
   throwIfCancelled(stop_token);
+  retryFailedArchives(db);
   auto findCatalog = prepare(db,
       "SELECT member_count,error FROM archive_catalogs WHERE digest=?1;");
   std::vector<ArchiveCandidate> uncached;
@@ -1109,7 +1305,8 @@ std::shared_ptr<const VfsArchiveMemberIndex> reconcileArchiveManifests(
                     sqlite3_reset(insertMember.get());
                     sqlite3_clear_bindings(insertMember.get());
                     bindDigest(db, insertMember.get(), 1, candidate.digest);
-                    bindText(db, insertMember.get(), 2, relative);
+                    // Never read, and it doubled the size of the catalog.
+                    bindText(db, insertMember.get(), 2, {});
                     bindText(db, insertMember.get(), 3, normalized);
                     if (sqlite3_step(insertMember.get()) != SQLITE_DONE) {
                       throwDb(db, "Adding archive manifest member");
@@ -1305,6 +1502,15 @@ std::shared_ptr<const VfsArchiveMemberIndex> reconcileArchiveManifests(
     if (sqlite3_step(store.get()) != SQLITE_DONE) {
       throwDb(db, "Storing archive membership cache");
     }
+    auto prune = prepare(db,
+        "DELETE FROM archive_membership_cache WHERE archive_set_digest<>?1"
+        " AND rowid NOT IN(SELECT rowid FROM archive_membership_cache"
+        " ORDER BY rowid DESC LIMIT ?2);");
+    bindDigest(db, prune.get(), 1, setDigest);
+    sqlite3_bind_int(prune.get(), 2, kArchiveMembershipCaches);
+    if (sqlite3_step(prune.get()) != SQLITE_DONE) {
+      throwDb(db, "Pruning archive membership cache");
+    }
     state.archive_membership_cache_bytes = bits.size();
   }
   return index;
@@ -1354,6 +1560,7 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
   DbPtr db(raw);
   sqlite3_busy_timeout(db.get(), 30000);
   initializeSchema(db.get());
+  compactCatalog(db.get());
   throwIfCancelled(stop_token);
   exec(db.get(), "BEGIN IMMEDIATE;");
 
@@ -1432,9 +1639,8 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
       }
     }
 
-    auto loadRootFiles = prepare(db.get(),
-        "SELECT normalized_path,device,inode,size,mode,mtime_ns,ctime_ns,blake3"
-        " FROM catalog_files WHERE root_key=?1;");
+    auto loadRootFiles = prepare(db.get(), kLoadRootFilesSql);
+    std::unordered_set<std::string> processedRoots;
     auto upsert = prepare(db.get(),
         "INSERT INTO catalog_files(root_key,relative_path,normalized_path,origin,"
         "is_backing,device,inode,size,mode,mtime_ns,ctime_ns,blake3,seen_generation)"
@@ -1519,7 +1725,7 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
     reportProgress();
     // Provider trees are walked in parallel; results are merged below in
     // priority order, so the tree is the same as a sequential walk.
-    ProviderScanner scanner(roots, stop_token);
+    ProviderScanner scanner(roots, m_database_path, stop_token);
     for (std::size_t rootIndex = 0; rootIndex < roots.size(); ++rootIndex) {
       const Root& root = roots[rootIndex];
       throwIfCancelled(stop_token);
@@ -1533,36 +1739,20 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
       std::string rootBase = root.path;
       if (rootBase.empty() || rootBase.back() != '/') rootBase += '/';
       std::vector<PendingCatalogFile> pendingFiles;
-      std::unordered_map<std::string, CachedCatalogFile> cachedFiles;
       std::unordered_set<std::string> seenFiles;
 
-      sqlite3_reset(loadRootFiles.get());
-      sqlite3_clear_bindings(loadRootFiles.get());
-      bindText(db.get(), loadRootFiles.get(), 1, root.key);
-      while (sqlite3_step(loadRootFiles.get()) == SQLITE_ROW) {
-        throwIfCancelled(stop_token);
-        const auto* normalized = reinterpret_cast<const char*>(
-            sqlite3_column_text(loadRootFiles.get(), 0));
-        if (normalized == nullptr) continue;
-        CachedCatalogFile cached;
-        cached.device = sqlite3_column_int64(loadRootFiles.get(), 1);
-        cached.inode = sqlite3_column_int64(loadRootFiles.get(), 2);
-        cached.size = sqlite3_column_int64(loadRootFiles.get(), 3);
-        cached.mode = sqlite3_column_int64(loadRootFiles.get(), 4);
-        cached.mtime_ns = sqlite3_column_int64(loadRootFiles.get(), 5);
-        cached.ctime_ns = sqlite3_column_int64(loadRootFiles.get(), 6);
-        const void* digest = sqlite3_column_blob(loadRootFiles.get(), 7);
-        const int bytes = sqlite3_column_bytes(loadRootFiles.get(), 7);
-        cached.has_digest =
-            digest != nullptr &&
-            bytes == static_cast<int>(cached.digest.size());
-        if (cached.has_digest) {
-          std::memcpy(cached.digest.data(), digest, cached.digest.size());
-        }
-        cachedFiles.emplace(normalized, cached);
-        ++state.catalog_rows_loaded;
-        ++state.current_provider.catalog_rows_loaded;
-      }
+      ScannedRoot scanned = scanner.take(rootIndex);
+      // The workers only see rows from before this transaction, so a root that
+      // is listed twice has to be loaded here the second time.
+      const bool firstTime = processedRoots.insert(root.key).second;
+      const CachedCatalogFiles cachedFiles =
+          firstTime && scanned.cached
+              ? std::move(*scanned.cached)
+              : loadCachedFiles(db.get(), loadRootFiles.get(), root.key,
+                                stop_token);
+      state.catalog_rows_loaded += cachedFiles.size();
+      state.current_provider.catalog_rows_loaded += cachedFiles.size();
+      if (scanned.error != nullptr) std::rethrow_exception(scanned.error);
       seenFiles.reserve(cachedFiles.size());
       pendingFiles.reserve(cachedFiles.size());
 
@@ -1586,7 +1776,7 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
         }
       }
 
-      for (ScannedEntry& entry : scanner.take(rootIndex)) {
+      for (ScannedEntry& entry : scanned.entries) {
         throwIfCancelled(stop_token);
         if (entry.is_directory) {
           tree.root.insertNormalizedDirectory(entry.relative, entry.normalized);
@@ -1831,6 +2021,7 @@ VfsCatalogResult VfsCatalog::reconcileAndBuild(
     throwIfCancelled(stop_token);
     auto archiveMemberIndex = reconcileArchiveManifests(
         db.get(), archiveCandidates, visibleArchives, state, stop_token);
+    pruneArchiveLists(db.get(), archiveCandidates, generation, stop_token);
     state.archive_reconcile_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - archivesStart)

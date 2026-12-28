@@ -12,20 +12,26 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <iomanip>
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 
 #ifndef _WIN32
@@ -280,15 +286,79 @@ bool isReservedVirtualPath(const std::string& normalized)
          normalized.starts_with(".fluorine/index/");
 }
 
+// Runs task(0) to task(count - 1) on a few threads, this one included. The
+// first exception is rethrown once every thread has stopped.
+template <class Task>
+void runParallel(std::size_t count, const Task& task)
+{
+  std::atomic<std::size_t> next{0};
+  std::exception_ptr failure;
+  std::mutex failureMutex;
+  const auto work = [&] {
+    try {
+      for (std::size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
+        task(i);
+      }
+    } catch (...) {
+      next.store(count);
+      std::scoped_lock const lock(failureMutex);
+      if (!failure) failure = std::current_exception();
+    }
+  };
+
+  {
+    const std::size_t threadCount = std::min<std::size_t>(
+        count, std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+    std::vector<std::jthread> threads;
+    threads.reserve(threadCount);
+    for (std::size_t i = 1; i < threadCount; ++i) {
+      try {
+        threads.emplace_back(work);
+      } catch (const std::system_error&) {
+        break;  // the threads that did start do the rest
+      }
+    }
+    work();
+  }
+  if (failure) std::rethrow_exception(failure);
+}
+
 std::vector<VfsIndexResolvedFile> flattenTree(
     const VfsTree& tree, const fs::path& dataDirectory,
     VfsIndexConsumerPathStyle pathStyle)
 {
-  std::vector<VfsIndexResolvedFile> files;
-  files.reserve(tree.file_count);
+  // Directories above this depth are listed on their own, the ones at this
+  // depth with everything below them. That gives enough separate pieces to
+  // share between threads: most files are deep inside textures and meshes.
+  constexpr int kSplitDepth = 4;
+  struct Piece
+  {
+    const VfsNode* directory;
+    std::string path;
+    bool recursive;
+  };
+  std::vector<Piece> pieces;
+  const auto split = [&](const auto& self, const VfsNode& directory,
+                         const std::string& path, int depth) -> void {
+    const bool recursive = depth >= kSplitDepth;
+    pieces.push_back({&directory, path, recursive});
+    if (recursive) return;
+    for (const auto& [key, child] : directory.dir_info.children) {
+      if (child == nullptr || !child->is_directory) continue;
+      const auto display = directory.dir_info.display_names.find(key);
+      self(self, *child,
+           joinVirtual(path, display != directory.dir_info.display_names.end()
+                                 ? display->second
+                                 : key),
+           depth + 1);
+    }
+  };
+  split(split, tree.root, {}, 0);
+
   const std::string dataDirectoryString = dataDirectory.string();
   const auto visit = [&](const auto& self, const VfsNode& directory,
-                         const std::string& parentPath) -> void {
+                         const std::string& parentPath, bool recursive,
+                         std::vector<VfsIndexResolvedFile>& files) -> void {
     for (const auto& [key, childPointer] : directory.dir_info.children) {
       if (childPointer == nullptr) continue;
       const auto display = directory.dir_info.display_names.find(key);
@@ -298,7 +368,7 @@ std::vector<VfsIndexResolvedFile> flattenTree(
               : key;
       const std::string virtualPath = joinVirtual(parentPath, name);
       if (childPointer->is_directory) {
-        self(self, *childPointer, virtualPath);
+        if (recursive) self(self, *childPointer, virtualPath, true, files);
         continue;
       }
 
@@ -353,16 +423,47 @@ std::vector<VfsIndexResolvedFile> flattenTree(
       files.push_back(std::move(exported));
     }
   };
-  visit(visit, tree.root, {});
 
-  // A flat vector keeps deterministic publication order without retaining a
-  // second allocation-heavy std::map of every resolved file. Large profiles
-  // otherwise briefly hold both representations during publication.
-  std::sort(files.begin(), files.end(),
-            [](const VfsIndexResolvedFile& left,
-               const VfsIndexResolvedFile& right) {
-              return left.normalized_path < right.normalized_path;
-            });
+  const auto byPath = [](const VfsIndexResolvedFile& left,
+                         const VfsIndexResolvedFile& right) {
+    return left.normalized_path < right.normalized_path;
+  };
+  std::vector<std::vector<VfsIndexResolvedFile>> parts(pieces.size());
+  runParallel(pieces.size(), [&](std::size_t i) {
+    visit(visit, *pieces[i].directory, pieces[i].path, pieces[i].recursive,
+          parts[i]);
+    std::sort(parts[i].begin(), parts[i].end(), byPath);
+  });
+
+  // Merge the sorted parts pairwise. A flat vector keeps deterministic
+  // publication order without an allocation-heavy std::map of every file.
+  std::erase_if(parts, [](const auto& part) { return part.empty(); });
+  while (parts.size() > 1) {
+    // Similar sizes together, so files aren't moved more often than needed.
+    std::sort(parts.begin(), parts.end(), [](const auto& left, const auto& right) {
+      return left.size() < right.size();
+    });
+    std::vector<std::vector<VfsIndexResolvedFile>> merged((parts.size() + 1) / 2);
+    runParallel(merged.size(), [&](std::size_t i) {
+      auto& left = parts[2 * i];
+      if (2 * i + 1 == parts.size()) {
+        merged[i] = std::move(left);
+        return;
+      }
+      auto& right = parts[2 * i + 1];
+      merged[i].reserve(left.size() + right.size());
+      std::merge(std::make_move_iterator(left.begin()),
+                 std::make_move_iterator(left.end()),
+                 std::make_move_iterator(right.begin()),
+                 std::make_move_iterator(right.end()),
+                 std::back_inserter(merged[i]), byPath);
+      std::vector<VfsIndexResolvedFile>().swap(left);
+      std::vector<VfsIndexResolvedFile>().swap(right);
+    });
+    parts = std::move(merged);
+  }
+  std::vector<VfsIndexResolvedFile> files;
+  if (!parts.empty()) files = std::move(parts.front());
   for (size_t i = 1; i < files.size(); ++i) {
     if (files[i - 1].normalized_path == files[i].normalized_path) {
       throw std::runtime_error(
@@ -1349,10 +1450,6 @@ VfsIndexPublicationResult VfsIndexPublisher::publish(
 
     const std::optional<std::string> previous =
         locatorGeneration(locatorPath);
-    std::vector<VfsIndexResolvedFile> files =
-        flattenTree(tree, dataDirectory, context.consumer_path_style);
-    const VfsDigest snapshotDigest = resolvedDigest(files);
-    const std::size_t fileCount = files.size();
 #ifdef _WIN32
     const std::string hostPathStyle = "windows";
 #else
@@ -1369,6 +1466,31 @@ VfsIndexPublicationResult VfsIndexPublisher::publish(
         locatorStatusError
             ? locatorStatusError != std::errc::no_such_file_or_directory
             : fs::exists(locatorStatus);
+
+    // Validating the existing index doesn't depend on the new tree, so do it
+    // while the tree is listed, but only if the index looks reusable. The
+    // conditions below still decide, in the same order as before.
+    std::future<VfsIndexValidationResult> existingValidation;
+    if (existing && existing->producer == context.producer &&
+        existing->instance_name == context.instance_name &&
+        existing->profile_name == context.profile_name &&
+        existing->profile_digest == std::optional<VfsDigest>{profileDigest} &&
+        existing->host_path_style == hostPathStyle &&
+        fs::path(existing->host_database_path).lexically_normal() ==
+            (indexDirectory / ("vfs-index-" + existing->generation + ".sqlite3"))
+                .lexically_normal()) {
+      existingValidation =
+          std::async(std::launch::async | std::launch::deferred, [&existing] {
+            return VfsIndexValidator::validateDatabase(
+                fs::path(existing->host_database_path).lexically_normal(),
+                *existing);
+          });
+    }
+
+    std::vector<VfsIndexResolvedFile> files =
+        flattenTree(tree, dataDirectory, context.consumer_path_style);
+    const VfsDigest snapshotDigest = resolvedDigest(files);
+    const std::size_t fileCount = files.size();
 
     if (!locatorPresent) {
       result.reuse_reason = VfsIndexReuseReason::NoPriorLocator;
@@ -1404,8 +1526,10 @@ VfsIndexPublicationResult VfsIndexPublisher::publish(
             VfsIndexReuseReason::HostOrConsumerPathChanged;
       } else {
         const auto validation =
-            VfsIndexValidator::validateDatabase(
-                existingDatabase, *existing);
+            existingValidation.valid()
+                ? existingValidation.get()
+                : VfsIndexValidator::validateDatabase(
+                      existingDatabase, *existing);
         if (!validation) {
           result.reuse_reason = VfsIndexReuseReason::InvalidDatabase;
         } else if (!providerRowsMatch(
