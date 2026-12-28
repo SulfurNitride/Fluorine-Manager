@@ -7,6 +7,8 @@ class OrganizerCore;
 class IUserInterface;
 
 #include <QFile>
+#include <QMap>
+#include <QSet>
 #include <QPluginLoader>
 #include <QtPlugin>
 #include <iplugindiagnose.h>
@@ -420,6 +422,10 @@ private:
   // user interface in m_UserInterface.
   void startPluginsImpl(const std::vector<QObject*>& plugins) const;
 
+  // Log every plugin with its state, and the reason for each one that did not load
+  // or cannot be enabled.
+  void logPluginReport() const;
+
   /**
    * @brief Unload the given plugin.
    *
@@ -500,6 +506,12 @@ private:
 
   std::map<QString, MOBase::IPluginGame*> m_SupportedGames;
   QStringList m_FailedPlugins;
+
+  // Entries found in the plugins folders by the last loadPlugins(), and why the ones
+  // that failed did so. Both use clean paths.
+  QStringList m_PluginCandidates;
+  QMap<QString, QString> m_LoadProblems;
+  QSet<MOBase::IPlugin*> m_FailedInit;
   std::vector<QPluginLoader*> m_PluginLoaders;
 
   PreviewGenerator m_PreviewGenerator;

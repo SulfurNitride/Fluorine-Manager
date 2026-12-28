@@ -3,6 +3,7 @@
 #include "organizercore.h"
 #include "organizerproxy.h"
 #include "plugincompatibility.h"
+#include "pluginloadreport.h"
 #include "report.h"
 #include "shared/appconfig.h"
 #include <QAction>
@@ -370,6 +371,111 @@ void PluginContainer::startPlugins(IUserInterface* userInterface)
 {
   m_UserInterface = userInterface;
   startPluginsImpl(plugins<QObject>());
+  logPluginReport();
+}
+
+void PluginContainer::logPluginReport() const
+{
+  if (!m_Organizer) {
+    return;
+  }
+
+  QMap<QString, QString> enabled, disabled, unavailable;
+  QSet<QString> loadedPaths;
+  int otherGames = 0;
+
+  for (const auto& [plugin, requirements] : m_Requirements) {
+    if (m_FailedInit.contains(plugin)) {
+      continue;
+    }
+    const QString path = QDir::cleanPath(filepath(plugin));
+    loadedPaths.insert(path);
+
+    QString name;
+    try {
+      name = plugin->name();
+      if (implementInterface<IPluginGame>(plugin) && plugin != managedGame()) {
+        ++otherGames;
+        continue;
+      }
+      if (requirements.master()) {
+        continue;
+      }
+
+      const QString label =
+          QStringLiteral("%1 %2 (%3)")
+              .arg(name, plugin->version().canonicalString(),
+                   path.isEmpty() ? QStringLiteral("built-in")
+                                  : QDir::toNativeSeparators(path));
+      if (isEnabled(plugin)) {
+        enabled[name] = label;
+        continue;
+      }
+
+      QStringList reasons;
+      for (const auto& problem : requirements.problems()) {
+        reasons.append(problem.shortDescription());
+      }
+      if (reasons.isEmpty()) {
+        disabled[name] = label;
+      } else {
+        unavailable[name] = label + ": " + reasons.join("; ");
+      }
+    } catch (const std::exception& e) {
+      unavailable[name] =
+          QStringLiteral("%1 (%2): %3")
+              .arg(name, path, PluginLoadReport::firstLine(QString::fromUtf8(e.what())));
+    }
+  }
+
+  QStringList notLoaded, windowsPlugins;
+  for (auto it = m_LoadProblems.cbegin(); it != m_LoadProblems.cend(); ++it) {
+    notLoaded.append(QDir::toNativeSeparators(it.key()) + ": " + it.value());
+  }
+  for (const auto& path : m_PluginCandidates) {
+    if (m_LoadProblems.contains(path)) {
+      continue;
+    }
+    // Native plugin folders register the library inside the folder.
+    const bool loaded = std::any_of(
+        loadedPaths.cbegin(), loadedPaths.cend(), [&path](const QString& other) {
+          return other == path || other.startsWith(path + '/');
+        });
+    if (loaded) {
+      continue;
+    }
+    const auto entry = PluginLoadReport::classifyUnloaded(path);
+    if (entry.kind == PluginLoadReport::EntryKind::WindowsPlugin) {
+      windowsPlugins.append(QFileInfo(path).fileName());
+    } else if (entry.kind == PluginLoadReport::EntryKind::Unloaded) {
+      notLoaded.append(QDir::toNativeSeparators(path) + ": " + entry.reason);
+    }
+  }
+
+  const auto* game = managedGame();
+  log::info("plugin report for game '{}': {} enabled, {} disabled, {} cannot be "
+            "enabled, {} not loaded",
+            game ? game->gameName() : QStringLiteral("<none>"), enabled.size(),
+            disabled.size(), unavailable.size(), notLoaded.size());
+  for (const auto& label : enabled) {
+    log::info("plugin enabled: {}", label);
+  }
+  for (const auto& label : disabled) {
+    log::info("plugin disabled in settings or by default: {}", label);
+  }
+  for (const auto& label : unavailable) {
+    log::info("plugin cannot be enabled: {}", label);
+  }
+  for (const auto& label : notLoaded) {
+    log::warn("plugin not loaded: {}", label);
+  }
+  if (!windowsPlugins.isEmpty()) {
+    log::info("ignored {} Windows-only plugin(s): {}", windowsPlugins.size(),
+              windowsPlugins.join(", "));
+  }
+  if (otherGames > 0) {
+    log::info("{} plugin(s) for other games are loaded but inactive", otherGames);
+  }
 }
 
 QStringList PluginContainer::implementedInterfaces(IPlugin* plugin) const
@@ -587,6 +693,9 @@ IPlugin* PluginContainer::registerPlugin(QObject* plugin, const QString& filepat
       log::warn("Trying to register two plugins with the name '{}' (from {} and {}), "
                 "the second one will not be registered.",
                 pluginObj->name(), this->filepath(other), QDir::cleanPath(filepath));
+      m_LoadProblems[QDir::cleanPath(filepath)] =
+          QStringLiteral("a plugin named '%1' is already loaded from %2")
+              .arg(pluginObj->name(), this->filepath(other));
       return nullptr;
     }
   } else {
@@ -699,6 +808,9 @@ IPlugin* PluginContainer::registerPlugin(QObject* plugin, const QString& filepat
     }
   }
 
+  m_FailedInit.insert(pluginObj);
+  m_LoadProblems[QDir::cleanPath(filepath)] =
+      QStringLiteral("plugin '%1' failed to initialize").arg(pluginObj->name());
   return nullptr;
 }
 
@@ -915,6 +1027,8 @@ std::vector<QObject*> PluginContainer::loadProxied(const QString& filepath,
     // per file and do not  have a good way of supporting multiple inheritance.
     QList<QObject*> matchingPlugins = proxy->load(filepath);
     if (matchingPlugins.isEmpty()) {
+      m_LoadProblems[QDir::cleanPath(filepath)] =
+          QStringLiteral("no plugin was created, see the errors above");
       log::debug("no plugins were returned for proxied candidate '{}' via proxy '{}'",
                 QDir::toNativeSeparators(filepath), proxy->name());
       printPluginDiagToStderr(
@@ -983,6 +1097,8 @@ std::vector<QObject*> PluginContainer::loadProxied(const QString& filepath,
             .arg(proxy->name())
             .arg(proxiedPlugins.size()));
   } catch (const std::exception& e) {
+    m_LoadProblems[QDir::cleanPath(filepath)] =
+        PluginLoadReport::firstLine(QString::fromUtf8(e.what()));
     log::error("failed to initialize proxied candidate '{}' via proxy '{}': {}",
                QDir::toNativeSeparators(filepath),
                (proxy ? proxy->name() : QStringLiteral("<null>")), e.what());
@@ -994,6 +1110,7 @@ std::vector<QObject*> PluginContainer::loadProxied(const QString& filepath,
     reportError(
         QObject::tr("failed to initialize plugin %1: %2").arg(filepath).arg(e.what()));
   } catch (...) {
+    m_LoadProblems[QDir::cleanPath(filepath)] = QStringLiteral("unknown exception");
     log::error("failed to initialize proxied candidate '{}' via proxy '{}': "
                "unknown exception",
                QDir::toNativeSeparators(filepath),
@@ -1015,6 +1132,7 @@ QObject* PluginContainer::loadQtPlugin(const QString& filepath)
   std::unique_ptr<QPluginLoader> pluginLoader(new QPluginLoader(filepath, this));
   if (pluginLoader->instance() == nullptr) {
     m_FailedPlugins.push_back(filepath);
+    m_LoadProblems[QDir::cleanPath(filepath)] = pluginLoader->errorString();
     log::error("failed to load plugin {}: {}", filepath, pluginLoader->errorString());
   } else {
     QObject* object = pluginLoader->instance();
@@ -1277,6 +1395,9 @@ void PluginContainer::loadPlugins()
   TimeThis tt("PluginContainer::loadPlugins()");
 
   unloadPlugins();
+  m_PluginCandidates.clear();
+  m_LoadProblems.clear();
+  m_FailedInit.clear();
 
   for (QObject* plugin : QPluginLoader::staticInstances()) {
     registerPlugin(plugin, "", nullptr);
@@ -1468,20 +1589,27 @@ void PluginContainer::loadPlugins()
   for (auto it = pluginMap.cbegin(); it != pluginMap.cend(); ++it) {
     const QString& fileName = it.key();
     const QString& filepath = it.value();
+    m_PluginCandidates.append(QDir::cleanPath(filepath));
 
     if (hardBlacklist.contains(fileName.toLower())) {
       log::debug("plugin \"{}\" is hard-blacklisted, skipping", fileName);
+      m_LoadProblems[QDir::cleanPath(filepath)] =
+          QStringLiteral("not needed or not supported in Fluorine");
       continue;
     }
 
     if (skipPlugin == fileName) {
       log::debug("plugin \"{}\" skipped for this session", fileName);
+      m_LoadProblems[QDir::cleanPath(filepath)] =
+          QStringLiteral("skipped for this session after a crash");
       continue;
     }
 
     if (m_Organizer) {
       if (m_Organizer->settings().plugins().blacklisted(fileName)) {
         log::debug("plugin \"{}\" blacklisted", fileName);
+        m_LoadProblems[QDir::cleanPath(filepath)] =
+            QStringLiteral("blacklisted in Settings > Plugins");
         continue;
       }
     }

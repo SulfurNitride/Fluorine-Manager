@@ -335,6 +335,18 @@ void PluginsSettingsTab::on_pluginsList_currentItemChanged(QTreeWidgetItem* curr
   else {
     ui->enabledCheckbox->setDisabled(true);
     ui->enabledCheckbox->setChecked(false);
+
+    // The tooltip of a disabled checkbox is easy to miss, so also say it in the text.
+    QStringList reasons;
+    for (const auto& problem : problems) {
+      reasons.append(problem.shortDescription().toHtmlEscaped());
+    }
+    const QString description = plugin->description();
+    ui->descriptionLabel->setText(
+        (Qt::mightBeRichText(description) ? description : description.toHtmlEscaped()) +
+        "<p><b>" + QObject::tr("Cannot be enabled:") + "</b> " + reasons.join("<br>") +
+        "</p>");
+
     if (problems.size() == 1) {
       ui->enabledCheckbox->setToolTip(problems[0].shortDescription());
     } else {
