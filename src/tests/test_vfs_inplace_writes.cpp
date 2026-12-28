@@ -2,12 +2,14 @@
 // land. Mirrors MO2/USVFS: existing mod/profile files are edited in place, only
 // new files go to staging/overwrite, and base-game files stay untouched (COW).
 
+#include "openfilelimit.h"
 #include "vfs/mo2filesystem.h"
 
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,6 +112,7 @@ public:
   const fs::path& mountPoint() const { return m_mount; }
   // Applied by mount(); set before calling it.
   bool advertiseCaseInsensitive = false;
+  unsigned workerThreads = 4;
   // Path of a fluorine-fuse-helper to enable kernel passthrough with; files of
   // at least passthroughMinSize use it.
   std::string passthroughHelper;
@@ -201,7 +205,7 @@ public:
     m_invalidations = std::thread([ctx = m_ctx] { mo2RunKernelInvalidations(ctx.get()); });
     m_loop = std::thread([this] {
       fuse_loop_config* cfg = fuse_loop_cfg_create();
-      fuse_loop_cfg_set_max_threads(cfg, 4);
+      fuse_loop_cfg_set_max_threads(cfg, workerThreads);
       fuse_session_loop_mt(m_session, cfg);
       fuse_loop_cfg_destroy(cfg);
     });
@@ -970,5 +974,75 @@ TEST(VfsPassthrough, OpensOfOneFileShareABackingIdAndWritersStayNormal)
   }
   EXPECT_EQ(registrations(), before + 1)
       << "passthrough never became available again after the writer closed";
+  vfs.unmount();
+}
+
+// More open files than the VFS keeps descriptors for, read from many threads:
+// a descriptor evicted during a read used to be closed and its number reused,
+// so the read returned another file's contents.
+TEST(VfsReads, EvictingCachedDescriptorsNeverReturnsAnotherFilesData)
+{
+  constexpr int kFiles       = 1600;  // above MAX_RETAINED_RO_FDS (1024)
+  constexpr int kReaders     = 16;
+  constexpr size_t kPage     = 4096;
+  constexpr size_t kPages    = 16;
+  constexpr auto kDuration   = std::chrono::seconds(5);
+
+  openfilelimit::raiseToHardLimit("test");
+  rlimit limit {};
+  ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &limit), 0);
+  if (limit.rlim_cur < 8192) {
+    GTEST_SKIP() << "open file limit too low: " << limit.rlim_cur;
+  }
+
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  vfs.workerThreads = 16;  // enough overlap to hit the race reliably
+  const auto name = [](int i) { return "f" + std::to_string(i) + ".esp"; };
+  for (int i = 0; i < kFiles; ++i) {
+    std::string data(kPage * kPages, '\0');
+    for (size_t at = 0; at < data.size(); at += sizeof(i)) {
+      std::memcpy(&data[at], &i, sizeof(i));
+    }
+    writeText(vfs.modA() / name(i), data);
+    ASSERT_EQ(fs::file_size(vfs.modA() / name(i)), data.size()) << "disk full?";
+    vfs.addModFile(vfs.modA() / name(i), name(i));
+  }
+  MOUNT_OR_SKIP(vfs);
+
+  std::vector<int> fds;
+  for (int i = 0; i < kFiles; ++i) {
+    fds.push_back(::open((vfs.mountPoint() / name(i)).c_str(), O_RDONLY | O_CLOEXEC));
+    ASSERT_GE(fds.back(), 0) << strerror(errno);
+  }
+
+  std::atomic<uint64_t> wrong {0}, failed {0};
+  const auto end = std::chrono::steady_clock::now() + kDuration;
+  std::vector<std::thread> readers;
+  for (int t = 0; t < kReaders; ++t) {
+    readers.emplace_back([&, t] {
+      std::minstd_rand random(static_cast<unsigned>(t + 1));
+      std::vector<char> page(kPage);
+      while (std::chrono::steady_clock::now() < end) {
+        const int i     = static_cast<int>(random() % kFiles);
+        const off_t off = static_cast<off_t>((random() % kPages) * kPage);
+        // Drop the kernel's copy so the read reaches the VFS.
+        posix_fadvise(fds[i], 0, 0, POSIX_FADV_DONTNEED);
+        if (pread(fds[i], page.data(), kPage, off) != static_cast<ssize_t>(kPage)) {
+          ++failed;
+          continue;
+        }
+        int got = -1;
+        std::memcpy(&got, page.data(), sizeof(got));
+        if (got != i) ++wrong;
+      }
+    });
+  }
+  for (auto& reader : readers) reader.join();
+  for (const int fd : fds) ::close(fd);
+
+  EXPECT_GT(vfs.context()->retained_ro_fd_evictions.load(), 0u);
+  EXPECT_EQ(wrong.load(), 0u);
+  EXPECT_EQ(failed.load(), 0u);
   vfs.unmount();
 }

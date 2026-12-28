@@ -51,6 +51,34 @@ double negativeTtlSeconds(const Mo2FsContext* ctx) { return ctx->cache_disabled 
 double attrCacheSeconds(const Mo2FsContext* ctx) { return ctx->cache_disabled ? 0.0 : 86400.0; }
 int vfsKeepCache(const Mo2FsContext* ctx) { return ctx->cache_disabled ? 0 : 1; }
 constexpr size_t MAX_RETAINED_RO_FDS  = 1024;
+
+// Private reference to a descriptor cached in Mo2FsContext::open_files. Another
+// worker may evict and close a cached read-only descriptor as soon as
+// open_files_mutex is released, and its number can then be reused for a
+// different file. Duplicate it while holding the mutex and use only the copy.
+int duplicateCachedFd(int fd)
+{
+  return fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
+}
+
+class ScopedFd
+{
+public:
+  explicit ScopedFd(int fd = -1) : m_fd(fd) {}
+  ~ScopedFd() { reset(); }
+  ScopedFd(const ScopedFd&)            = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  int get() const { return m_fd; }
+  void reset(int fd = -1)
+  {
+    if (m_fd >= 0) close(m_fd);
+    m_fd = fd;
+  }
+
+private:
+  int m_fd;
+};
+
 constexpr uint64_t SLOW_OP_LOG_NS     = 100ull * 1000ull * 1000ull;
 constexpr uint64_t AUDIO_TRACE_LOG_LIMIT = 4096;
 
@@ -1814,14 +1842,14 @@ bool ensureReadableOpenFile(Mo2FsContext* ctx, uint64_t fh, int* outFd,
       errno = EBADF;
       return false;
     }
-    fd        = it->second.fd;
+    fd        = duplicateCachedFd(it->second.fd);
     realPath  = it->second.real_path;
     isBacking = it->second.is_backing;
   }
 
   if (fd >= 0) {
     *outFd = fd;
-    *outCloseWhenDone = false;
+    *outCloseWhenDone = true;
     return true;
   }
 
@@ -2836,7 +2864,7 @@ void mo2_read(fuse_req_t req, fuse_ino_t /*ino*/, size_t size, off_t off,
   ctx->read_count.fetch_add(1, std::memory_order_relaxed);
   maybeLogCounters(ctx);
 
-  int fd = -1;
+  ScopedFd fd;
   std::string realPath;
   bool isBacking = false;
   bool writable = false;
@@ -2848,7 +2876,7 @@ void mo2_read(fuse_req_t req, fuse_ino_t /*ino*/, size_t size, off_t off,
       fuse_reply_err(req, EBADF);
       return;
     }
-    fd       = it->second.fd;
+    fd.reset(duplicateCachedFd(it->second.fd));
     realPath = it->second.real_path;
     isBacking = it->second.is_backing;
     writable = it->second.writable;
@@ -2871,12 +2899,12 @@ void mo2_read(fuse_req_t req, fuse_ino_t /*ino*/, size_t size, off_t off,
         static_cast<uint64_t>(size), std::memory_order_relaxed);
   }
 
-  int localFd = fd;
+  int localFd = fd.get();
   if (localFd < 0) {
     if (isBacking && ctx->backing_dir_fd >= 0) {
-      localFd = openat(ctx->backing_dir_fd, realPath.c_str(), O_RDONLY);
+      localFd = openat(ctx->backing_dir_fd, realPath.c_str(), O_RDONLY | O_CLOEXEC);
     } else {
-      localFd = open(realPath.c_str(), O_RDONLY);
+      localFd = open(realPath.c_str(), O_RDONLY | O_CLOEXEC);
     }
     if (localFd < 0) {
       const int openError = errno != 0 ? errno : EIO;
@@ -2888,6 +2916,7 @@ void mo2_read(fuse_req_t req, fuse_ino_t /*ino*/, size_t size, off_t off,
       fuse_reply_err(req, EIO);
       return;
     }
+    fd.reset(localFd);
     ctx->lazy_ro_fd_opens.fetch_add(1, std::memory_order_relaxed);
     if (!writable) {
       const uint64_t tick = ctx->fd_lru_tick.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2896,17 +2925,16 @@ void mo2_read(fuse_req_t req, fuse_ino_t /*ino*/, size_t size, off_t off,
         std::scoped_lock lock(ctx->open_files_mutex);
         auto it = ctx->open_files.find(fi->fh);
         if (it != ctx->open_files.end() && it->second.fd < 0 && !it->second.writable) {
-          it->second.fd = localFd;
+          it->second.fd = duplicateCachedFd(localFd);
           it->second.last_read_tick = tick;
-          retained = true;
+          retained = it->second.fd >= 0;
         }
       }
-      if (!retained) {
-        close(localFd);
-        fuse_reply_err(req, EBADF);
-        return;
+      // When another worker cached its descriptor first, this read still
+      // completes on its own one.
+      if (retained) {
+        pruneRetainedReadOnlyFds(ctx);
       }
-      pruneRetainedReadOnlyFds(ctx);
     }
   } else if (!writable) {
     ctx->retained_ro_fd_hits.fetch_add(1, std::memory_order_relaxed);
@@ -4005,7 +4033,7 @@ void mo2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
   ctx->fsync_count.fetch_add(1, std::memory_order_relaxed);
   maybeLogCounters(ctx);
 
-  int fd = -1;
+  ScopedFd fd;
   {
     std::shared_lock lock(ctx->open_files_mutex);
     auto it = ctx->open_files.find(fi->fh);
@@ -4013,12 +4041,12 @@ void mo2_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
       fuse_reply_err(req, EBADF);
       return;
     }
-    fd = it->second.fd;
+    fd.reset(duplicateCachedFd(it->second.fd));
     _t.path = it->second.relative_path;
   }
 
-  if (fd >= 0) {
-    const int rc = datasync ? fdatasync(fd) : fsync(fd);
+  if (fd.get() >= 0) {
+    const int rc = datasync ? fdatasync(fd.get()) : fsync(fd.get());
     if (rc != 0) {
       fuse_reply_err(req, errno);
       return;
