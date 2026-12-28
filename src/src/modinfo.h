@@ -686,6 +686,12 @@ public:  // Methods after this do not come from IModInterface:
   virtual std::vector<EFlag> getFlags() const = 0;
 
   /**
+   * @return true if this mod has FLAG_FOMOD_REVIEW. Unlike getFlags(), this
+   *     doesn't have to check for conflicts, so it can be used on every mod.
+   */
+  virtual bool needsFomodReview() const { return false; }
+
+  /**
    * @return a list of conflict flags for this mod.
    */
   virtual std::vector<EConflictFlag> getConflictFlags() const = 0;

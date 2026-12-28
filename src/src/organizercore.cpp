@@ -16,6 +16,7 @@
 #include "instancemanager.h"
 #include "iplugingame.h"
 #include "iuserinterface.h"
+#include "memorydiagnostics.h"
 #include "messagedialog.h"
 #include "metainiutils.h"
 #include "modlistsortproxy.h"
@@ -62,6 +63,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -2380,6 +2382,8 @@ void OrganizerCore::onDirectoryRefreshed()
   m_StructureDeleter = MOShared::startSafeThread([=] {
     log::debug("structure deleter thread start");
     delete newStructure;
+    // glibc otherwise keeps the memory of the old structure for itself
+    MemoryDiagnostics::reclaimAllocatorPages();
     log::debug("structure deleter thread done");
   });
 
@@ -3426,7 +3430,10 @@ void OrganizerCore::afterRun(const QFileInfo& binary, int exitCode)
   // flushes the staging directory (moves new/changed files to overwrite)
   // and tears down the FUSE session. This mirrors Windows behaviour where
   // USVFS is only active while a hooked process is running.
+  QElapsedTimer afterRunTimer;
+  afterRunTimer.start();
   m_USVFS.unmount();
+  const auto unmountMs = afterRunTimer.elapsed();
   migrateGameLocalSavesFromOverwrite(managedGame(), overwritePath());
   movePGPatcherLogsToLogsFolder();
 
@@ -3590,6 +3597,9 @@ void OrganizerCore::afterRun(const QFileInfo& binary, int exitCode)
   refreshESPList(true);
   savePluginList();
   cycleDiagnostics();
+
+  log::info("cleaned up after running '{}' in {} ms (virtual file system: {} ms)",
+            binary.fileName(), afterRunTimer.elapsed(), unmountMs);
 
   // These callbacks should not fiddle with directory structure and ESPs.
   m_FinishedRun(binary.absoluteFilePath(), static_cast<unsigned int>(exitCode));

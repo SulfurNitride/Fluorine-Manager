@@ -3,7 +3,10 @@
 #include "shared/fileentry.h"
 #include "shared/filesorigin.h"
 #include "utility.h"
+#include <cwctype>
 #include <filesystem>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "iplugingame.h"
 #include "moddatachecker.h"
@@ -93,6 +96,19 @@ std::vector<ModInfo::EConflictFlag> ModInfoWithConflictInfo::getConflictFlags() 
   return result;
 }
 
+namespace
+{
+bool hasHiddenExtension(const std::wstring& name)
+{
+  static const std::wstring extension = ModInfo::s_HiddenExt.toLower().toStdWString();
+  return name.size() >= extension.size() &&
+         std::equal(extension.begin(), extension.end(), name.end() - extension.size(),
+                    [](wchar_t lower, wchar_t c) {
+                      return lower == static_cast<wchar_t>(std::towlower(c));
+                    });
+}
+}  // namespace
+
 ModInfoWithConflictInfo::Conflicts ModInfoWithConflictInfo::doConflictCheck() const
 {
   Conflicts conflicts;
@@ -117,12 +133,31 @@ ModInfoWithConflictInfo::Conflicts ModInfoWithConflictInfo::doConflictCheck() co
   if (m_Core.directoryStructure()->originExists(name)) {
     FilesOrigin const& origin = m_Core.directoryStructure()->getOriginByName(name);
     std::vector<FileEntryPtr> const files = origin.getFiles();
-    std::set<const DirectoryEntry*> checkedDirs;
+    std::unordered_set<const DirectoryEntry*> checkedDirs;
+
+    // Mods that conflict usually do so in many files; finding a mod by name for
+    // each of them is slow.
+    struct OtherMod
+    {
+      unsigned int index;
+      int priority;
+    };
+    std::unordered_map<OriginID, OtherMod> otherMods;
+    const auto otherMod = [&](OriginID id) -> const OtherMod& {
+      auto itor = otherMods.find(id);
+      if (itor == otherMods.end()) {
+        FilesOrigin const& o = m_Core.directoryStructure()->getOriginByID(id);
+        itor = otherMods
+                   .emplace(id, OtherMod{ModInfo::getIndex(ToQString(o.getName())),
+                                         o.getPriority()})
+                   .first;
+      }
+      return itor->second;
+    };
 
     // for all files in this origin
     for (const FileEntryPtr& file : files) {
-      if (QString::fromStdWString(file->getName())
-              .endsWith(ModInfo::s_HiddenExt, Qt::CaseInsensitive)) {
+      if (hasHiddenExtension(file->getName())) {
         hasHiddenFiles = true;
         // skip hidden file conflicts
         continue;
@@ -139,8 +174,7 @@ ModInfoWithConflictInfo::Conflicts ModInfoWithConflictInfo::doConflictCheck() co
             // well
             break;
           } else {
-            if (QString::fromStdWString(parent->getName())
-                    .endsWith(ModInfo::s_HiddenExt, Qt::CaseInsensitive)) {
+            if (hasHiddenExtension(parent->getName())) {
               hasHiddenFiles = hidden = true;
               break;
             }
@@ -153,8 +187,8 @@ ModInfoWithConflictInfo::Conflicts ModInfoWithConflictInfo::doConflictCheck() co
         }
       }
 
-      hasVisibleFiles   = true;
-      auto alternatives = file->getAlternatives();
+      hasVisibleFiles          = true;
+      const auto& alternatives = file->getAlternatives();
       if ((alternatives.empty()) ||
           std::find(dataIDs.begin(), dataIDs.end(), alternatives.back().originID()) !=
               dataIDs.end()) {
@@ -176,10 +210,8 @@ ModInfoWithConflictInfo::Conflicts ModInfoWithConflictInfo::doConflictCheck() co
 
         // If this is not the origin then determine the correct overwrite
         if (file->getOrigin() != origin.getID()) {
-          FilesOrigin const& altOrigin =
-              m_Core.directoryStructure()->getOriginByID(file->getOrigin());
-          unsigned int const altIndex = ModInfo::getIndex(ToQString(altOrigin.getName()));
-          if (!file->isFromArchive()) {
+          unsigned int const altIndex = otherMod(file->getOrigin()).index;
+          if (!file->getArchive().isValid()) {
             if (!archiveData.isValid())
               conflicts.m_OverwrittenList.insert(altIndex);
             else
@@ -196,13 +228,11 @@ ModInfoWithConflictInfo::Conflicts ModInfoWithConflictInfo::doConflictCheck() co
           if (!(std::find(dataIDs.begin(), dataIDs.end(),
                           alternatives.back().originID()) != dataIDs.end()) &&
               (altInfo.originID() != origin.getID())) {
-            FilesOrigin const& altOrigin =
-                m_Core.directoryStructure()->getOriginByID(altInfo.originID());
-            QString const altOriginName = ToQString(altOrigin.getName());
-            unsigned int const altIndex = ModInfo::getIndex(altOriginName);
+            const OtherMod& other       = otherMod(altInfo.originID());
+            unsigned int const altIndex = other.index;
             if (!altInfo.isFromArchive()) {
               if (!archiveData.isValid()) {
-                if (origin.getPriority() > altOrigin.getPriority()) {
+                if (origin.getPriority() > other.priority) {
                   conflicts.m_OverwriteList.insert(altIndex);
                 } else {
                   conflicts.m_OverwrittenList.insert(altIndex);

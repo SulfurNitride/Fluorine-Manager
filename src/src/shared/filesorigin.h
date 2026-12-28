@@ -44,7 +44,8 @@ public:
   void addFile(FileIndex index)
   {
     std::scoped_lock const lock(m_Mutex);
-    m_Files.insert(index);
+    m_FilesSorted = m_FilesSorted && (m_Files.empty() || m_Files.back() < index);
+    m_Files.push_back(index);
   }
 
   void removeFile(FileIndex index);
@@ -54,13 +55,22 @@ public:
 private:
   OriginID m_ID;
   bool m_Disabled;
-  std::set<FileIndex> m_Files;
+
+  // Unique indices in ascending order once sortFiles() has been called. Files
+  // are added one by one while mods are scanned, a vector takes a tenth of the
+  // memory of a set.
+  mutable std::vector<FileIndex> m_Files;
+  mutable bool m_FilesSorted = true;
+
   std::wstring m_Name;
   std::wstring m_Path;
   int m_Priority;
   boost::weak_ptr<FileRegister> m_FileRegister;
   boost::weak_ptr<OriginConnection> m_OriginConnection;
   mutable std::mutex m_Mutex;
+
+  // m_Mutex must be locked
+  void sortFiles() const;
 };
 
 }  // namespace MOShared

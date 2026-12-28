@@ -497,6 +497,16 @@ ProcessCompletion waitForProcessTree(const NativeProcess& process,
   QElapsedTimer noCandidateTimer;
   constexpr qint64 kNoCandidateGraceMs = 250;
 
+  // Looking for the game reads several files of every process on the system. When
+  // nothing matches (a loader that quits after starting the game, a tool that
+  // renames itself), do it less and less often instead of competing with the game
+  // for the whole session.
+  constexpr qint64 kMaxScanIntervalMs = 500;
+  QElapsedTimer lastScan;
+  qint64 scanIntervalMs = 0;
+  bool rootWasRunning   = true;
+  QElapsedTimer gameExited;
+
   const auto complete = [&] {
     const auto status = process.status();
     // Unowned Wine/Proton descendants have no waitable exit status. Keep the
@@ -520,7 +530,13 @@ ProcessCompletion waitForProcessTree(const NativeProcess& process,
       return {ProcessWaitResult::Error};
     }
     if (pendingLaunch && pendingStatus.state == env::ProcessState::Exited) {
-      pendingLaunch = {};
+      pendingLaunch  = {};
+      scanIntervalMs = 0;
+    }
+    const bool rootRunning = rootStatus.state == env::ProcessState::Running;
+    if (rootRunning != rootWasRunning) {
+      rootWasRunning = rootRunning;
+      scanIntervalMs = 0;
     }
 
     const auto trackedStatus = tracked ? tracked.status() : env::ProcessStatus{};
@@ -529,8 +545,18 @@ ProcessCompletion waitForProcessTree(const NativeProcess& process,
                  trackedStatus.error.message());
       return {ProcessWaitResult::Error};
     }
-    if (!tracked || trackedStatus.state == env::ProcessState::Exited) {
-      tracked = {};
+    if (tracked && trackedStatus.state == env::ProcessState::Exited) {
+      log::debug("game process {} exited", tracked.pid());
+      tracked        = {};
+      scanIntervalMs = 0;
+      gameExited.start();
+    }
+    // Once the root is gone, only a pending launch can keep this waiting for long.
+    const bool canDelayScan = rootRunning || pendingLaunch;
+    if (!tracked && (!canDelayScan || !lastScan.isValid() ||
+                     lastScan.elapsed() >= scanIntervalMs)) {
+      lastScan.start();
+      scanIntervalMs = std::min(scanIntervalMs + 50, kMaxScanIntervalMs);
       if (rootStatus.state == env::ProcessState::Running) {
         tracked = findTrackedProcess(pid, expected, &trackedName);
       }
@@ -563,6 +589,10 @@ ProcessCompletion waitForProcessTree(const NativeProcess& process,
         } else {
           if (!noCandidateTimer.isValid()) noCandidateTimer.start();
           if (noCandidateTimer.elapsed() >= kNoCandidateGraceMs) {
+            if (gameExited.isValid()) {
+              log::info("launch finished, {} ms after the last game process exited",
+                        gameExited.elapsed());
+            }
             return complete();
           }
         }

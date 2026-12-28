@@ -5,6 +5,8 @@
 #include <QHash>
 #include <QList>
 #include <QSaveFile>
+#include <QSet>
+#include <QVarLengthArray>
 
 namespace MetaIniUtils
 {
@@ -72,6 +74,76 @@ QByteArray canonicalize(const QByteArray& key)
   return key;
 }
 
+// Whether any key isn't in its canonical case or is present more than once in its
+// section. Almost every file is fine, and this runs for every mod on startup and
+// on every refresh, so it avoids building the structures needed to rewrite one.
+bool needsNormalizing(const QByteArray& raw)
+{
+  static const QSet<QByteArray> canonicalKeys = [] {
+    const auto values = canonicalKeyMap().values();
+    return QSet<QByteArray>(values.begin(), values.end());
+  }();
+
+  // enough for the known keys; let the full pass handle anything unusual
+  constexpr qsizetype MaxKeys = 64;
+  QVarLengthArray<QByteArrayView, MaxKeys> keys;
+
+  const QByteArrayView data(raw);
+  qsizetype pos       = 0;
+  const auto nextLine = [&] {
+    const qsizetype start = pos;
+    const qsizetype end   = data.indexOf('\n', start);
+    pos                   = end < 0 ? data.size() : end + 1;
+    return data.sliced(start, (end < 0 ? data.size() : end) - start);
+  };
+  const auto isContinued = [](QByteArrayView line) {
+    qsizetype n = 0;
+    while (n < line.size() && line[line.size() - 1 - n] == '\\') {
+      ++n;
+    }
+    return (n % 2) == 1;
+  };
+
+  while (pos < data.size()) {
+    QByteArrayView line          = nextLine();
+    const QByteArrayView trimmed = line.trimmed();
+
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      keys.clear();
+      continue;
+    }
+    if (trimmed.isEmpty() || trimmed.startsWith(';') || trimmed.startsWith('#')) {
+      continue;
+    }
+    const qsizetype eq = line.indexOf('=');
+    if (eq < 0) {
+      continue;
+    }
+
+    const QByteArrayView key = line.first(eq).trimmed();
+    if (!canonicalKeys.contains(QByteArray::fromRawData(key.data(), key.size())) &&
+        canonicalKeyMap().contains(key.toByteArray().toLower())) {
+      return true;
+    }
+    for (const QByteArrayView other : keys) {
+      if (other.size() == key.size() &&
+          other.compare(key, Qt::CaseInsensitive) == 0) {
+        return true;
+      }
+    }
+    if (keys.size() == MaxKeys) {
+      return true;
+    }
+    keys.push_back(key);
+
+    while (isContinued(line) && pos < data.size()) {
+      line = nextLine();
+    }
+  }
+
+  return false;
+}
+
 }  // namespace
 
 bool normalizeMetaIniCase(const QString& path)
@@ -83,7 +155,7 @@ bool normalizeMetaIniCase(const QString& path)
   const QByteArray raw = in.readAll();
   in.close();
 
-  if (raw.isEmpty()) {
+  if (raw.isEmpty() || !needsNormalizing(raw)) {
     return false;
   }
 

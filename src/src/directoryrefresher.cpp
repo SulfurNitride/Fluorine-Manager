@@ -30,6 +30,7 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include "report.h"
 #include "settings.h"
 #include "shared/util.h"
+#include "thread_utils.h"
 #include "utility.h"
 
 #include <gameplugins.h>
@@ -234,6 +235,7 @@ void DirectoryRefresher::addModBSAToStructure(DirectoryEntry* root,
   }
 
   std::vector<std::wstring> lo;
+  lo.reserve(loadOrder.size());
   for (auto&& s : loadOrder) {
     lo.push_back(s.toStdWString());
   }
@@ -252,7 +254,7 @@ void DirectoryRefresher::addModBSAToStructure(DirectoryEntry* root,
 
   root->addFromAllBSAs(modName.toStdWString(),
                        QDir::toNativeSeparators(directory).toStdWString(), priority,
-                       archivesW, enabledArchives, lo, dummy);
+                       archivesW, enabledArchives, ArchiveLoadOrder(lo), dummy);
 }
 
 void DirectoryRefresher::stealModFilesIntoStructure(DirectoryEntry* directoryStructure,
@@ -338,60 +340,6 @@ void DirectoryRefresher::addModToStructure(DirectoryEntry* directoryStructure,
   }
 }
 
-struct ModThread
-{
-  GameFeatures* gameFeatures;
-  DirectoryRefreshProgress* progress = nullptr;
-  DirectoryEntry* ds                 = nullptr;
-  std::wstring modName;
-  std::wstring path;
-  int prio = -1;
-  std::vector<std::wstring> archives;
-  std::set<std::wstring> enabledArchives;
-  std::vector<std::wstring>* loadOrder = nullptr;
-  DirectoryStats* stats                = nullptr;
-  env::DirectoryWalker walker;
-
-  std::condition_variable cv;
-  std::mutex mutex;
-  bool ready = false;
-
-  void wakeup()
-  {
-    {
-      std::scoped_lock const lock(mutex);
-      ready = true;
-    }
-
-    cv.notify_one();
-  }
-
-  void run()
-  {
-    std::unique_lock lock(mutex);
-    cv.wait(lock, [&] {
-      return ready;
-    });
-
-    SetThisThreadName(QString::fromStdWString(modName + L" refresher"));
-    ds->addFromOrigin(walker, modName, path, prio, *stats);
-
-    if (Settings::instance().archiveParsing()) {
-      ds->addFromAllBSAs(modName, path, prio, archives, enabledArchives, *loadOrder,
-                         *stats);
-    }
-
-    if (progress) {
-      progress->addDone();
-    }
-
-    SetThisThreadName(QString::fromStdWString(L"idle refresher"));
-    ready = false;
-  }
-};
-
-env::ThreadPool<ModThread> g_threads;
-
 void DirectoryRefresher::updateProgress(const DirectoryRefreshProgress* p)
 {
   // careful: called from multiple threads
@@ -408,68 +356,92 @@ void DirectoryRefresher::addMultipleModsFilesToStructure(
     progress->start(entries.size());
   }
 
-  log::debug("refresher: using {} threads", m_threadCount);
-  g_threads.setMax(m_threadCount);
+  const bool archiveParsing = Settings::instance().archiveParsing();
 
-  std::vector<std::wstring> loadOrder;
-  if (Settings::instance().archiveParsing()) {
+  ArchiveLoadOrder loadOrder;
+  std::set<std::wstring> enabledArchives;
+  if (archiveParsing) {
     auto gamePlugins = m_Core.gameFeatures().gameFeature<GamePlugins>();
     if (gamePlugins) {
-      QStringList const lo = gamePlugins->getLoadOrder();
-      loadOrder.reserve(lo.size());
-      for (auto&& s : lo) {
-        loadOrder.push_back(s.toStdWString());
+      std::vector<std::wstring> plugins;
+      for (auto&& s : gamePlugins->getLoadOrder()) {
+        plugins.push_back(s.toStdWString());
       }
+      loadOrder = ArchiveLoadOrder(plugins);
+    }
+    for (auto&& a : m_EnabledArchives) {
+      enabledArchives.insert(a.toStdWString());
     }
   }
 
+  // These take over files that are already in the structure. Do them before the
+  // threads start changing it.
+  std::vector<std::size_t> scanned;
+  scanned.reserve(entries.size());
   for (std::size_t i = 0; i < entries.size(); ++i) {
-    const auto& e  = entries[i];
-    const int prio = e.priority + 1;
+    const auto& e = entries[i];
 
     if constexpr (DirectoryStats::EnableInstrumentation) {
-      stats[i].mod = entries[i].modName.toStdString();
+      stats[i].mod = e.modName.toStdString();
+    }
+
+    if (e.stealFiles.empty()) {
+      scanned.push_back(i);
+      continue;
     }
 
     try {
-      if (!e.stealFiles.empty()) {
-        stealModFilesIntoStructure(directoryStructure, e.modName, prio, e.absolutePath,
-                                   e.stealFiles);
+      stealModFilesIntoStructure(directoryStructure, e.modName, e.priority + 1,
+                                 e.absolutePath, e.stealFiles);
+    } catch (const std::exception& ex) {
+      emit error(tr("failed to read mod (%1): %2").arg(e.modName, ex.what()));
+    }
+
+    if (progress) {
+      progress->addDone();
+    }
+  }
+
+  if (archiveParsing) {
+    // One mod can have most of the archives. Start those first, otherwise the
+    // other threads end up waiting for the one that got it last.
+    std::stable_sort(scanned.begin(), scanned.end(), [&](auto lhs, auto rhs) {
+      return entries[lhs].archives.size() > entries[rhs].archives.size();
+    });
+  }
+
+  const auto threadCount =
+      std::min(std::max<std::size_t>(m_threadCount, 1), scanned.size());
+  log::debug("refresher: using {} threads", threadCount);
+
+  parallelMap(
+      scanned.begin(), scanned.end(),
+      [&](std::size_t i) {
+        const auto& e = entries[i];
+
+        try {
+          const auto name = e.modName.toStdWString();
+          const auto path = QDir::toNativeSeparators(e.absolutePath).toStdWString();
+
+          directoryStructure->addFromOrigin(name, path, e.priority + 1, stats[i]);
+
+          if (archiveParsing) {
+            std::vector<std::wstring> archives;
+            for (auto&& a : e.archives) {
+              archives.push_back(a.toStdWString());
+            }
+            directoryStructure->addFromAllBSAs(name, path, e.priority + 1, archives,
+                                               enabledArchives, loadOrder, stats[i]);
+          }
+        } catch (const std::exception& ex) {
+          emit error(tr("failed to read mod (%1): %2").arg(e.modName, ex.what()));
+        }
 
         if (progress) {
           progress->addDone();
         }
-      } else {
-        auto& mt = g_threads.request();
-
-        mt.gameFeatures = &m_Core.gameFeatures();
-        mt.progress     = progress;
-        mt.ds           = directoryStructure;
-        mt.modName      = e.modName.toStdWString();
-        mt.path         = QDir::toNativeSeparators(e.absolutePath).toStdWString();
-        mt.prio         = prio;
-
-        mt.archives.clear();
-        for (auto&& a : e.archives) {
-          mt.archives.push_back(a.toStdWString());
-        }
-
-        mt.enabledArchives.clear();
-        for (auto&& a : m_EnabledArchives) {
-          mt.enabledArchives.insert(a.toStdWString());
-        }
-
-        mt.loadOrder = &loadOrder;
-        mt.stats     = &stats[i];
-
-        mt.wakeup();
-      }
-    } catch (const std::exception& ex) {
-      emit error(tr("failed to read mod (%1): %2").arg(e.modName, ex.what()));
-    }
-  }
-
-  g_threads.waitForAll();
+      },
+      threadCount);
 
   if constexpr (DirectoryStats::EnableInstrumentation) {
     dumpStats(stats);
@@ -510,7 +482,7 @@ void DirectoryRefresher::refresh()
           dummy);
     }
 
-    std::sort(m_Mods.begin(), m_Mods.end(), [](auto lhs, auto rhs) {
+    std::sort(m_Mods.begin(), m_Mods.end(), [](const auto& lhs, const auto& rhs) {
       return lhs.priority < rhs.priority;
     });
 

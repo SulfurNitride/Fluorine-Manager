@@ -44,15 +44,27 @@ void FilesOrigin::setName(const std::wstring& name)
   m_Name = name;
 }
 
+void FilesOrigin::sortFiles() const
+{
+  if (!m_FilesSorted) {
+    std::sort(m_Files.begin(), m_Files.end());
+    m_Files.erase(std::unique(m_Files.begin(), m_Files.end()), m_Files.end());
+    m_FilesSorted = true;
+  }
+}
+
 std::vector<FileEntryPtr> FilesOrigin::getFiles() const
 {
   std::vector<FileEntryPtr> result;
 
   {
     std::scoped_lock lock(m_Mutex);
+    sortFiles();
+    result.reserve(m_Files.size());
+    const auto fileRegister = m_FileRegister.lock();
 
     for (FileIndex fileIdx : m_Files) {
-      if (FileEntryPtr p = m_FileRegister.lock()->getFile(fileIdx)) {
+      if (FileEntryPtr p = fileRegister->getFile(fileIdx)) {
         result.push_back(p);
       }
     }
@@ -81,8 +93,9 @@ void FilesOrigin::enable(bool enabled, DirectoryStats& stats)
 
     {
       std::scoped_lock lock(m_Mutex);
-      copy = m_Files;
+      copy.insert(m_Files.begin(), m_Files.end());
       m_Files.clear();
+      m_FilesSorted = true;
     }
 
     m_FileRegister.lock()->removeOriginMulti(copy, m_ID);
@@ -95,9 +108,10 @@ void FilesOrigin::removeFile(FileIndex index)
 {
   std::scoped_lock lock(m_Mutex);
 
-  auto iter = m_Files.find(index);
+  sortFiles();
+  auto iter = std::lower_bound(m_Files.begin(), m_Files.end(), index);
 
-  if (iter != m_Files.end()) {
+  if (iter != m_Files.end() && *iter == index) {
     m_Files.erase(iter);
   }
 }

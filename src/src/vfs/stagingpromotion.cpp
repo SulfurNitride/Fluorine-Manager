@@ -8,16 +8,26 @@
 
 #include <blake3.h>
 
-#include <array>
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
+#include <limits>
+#include <linux/fs.h>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <system_error>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unordered_set>
 #include <unistd.h>
+#include <vector>
 
 namespace
 {
@@ -49,6 +59,58 @@ public:
 private:
   int m_value;
 };
+
+// Runs f(0) .. f(count - 1) on a few threads and waits for all of them. Every
+// index runs even when another one fails; the failure with the lowest index is
+// then rethrown, so the reported file does not depend on scheduling.
+//
+// Promotion spends most of its time waiting for fsync. Issuing those in
+// parallel lets the filesystem commit many files at once, which is what makes
+// thousands of small files (shader caches, generated meshes) quick to save.
+template <class F>
+void forEachParallel(size_t count, F&& f)
+{
+  constexpr size_t MaxThreads = 16;
+  std::atomic<size_t> next{0};
+  std::mutex errorMutex;
+  size_t errorIndex = std::numeric_limits<size_t>::max();
+  std::exception_ptr error;
+
+  const auto work = [&] {
+    for (size_t i = next++; i < count; i = next++) {
+      try {
+        f(i);
+      } catch (...) {
+        std::scoped_lock const lock(errorMutex);
+        if (i < errorIndex) {
+          errorIndex = i;
+          error      = std::current_exception();
+        }
+      }
+    }
+  };
+
+  {
+    std::vector<std::jthread> threads;
+    const size_t wanted = std::min(count, MaxThreads);
+    for (size_t i = 1; i < wanted; ++i) {
+      try {
+        threads.emplace_back(work);
+      } catch (const std::system_error&) {
+        break;  // out of threads: the ones already running do the work
+      }
+    }
+    work();
+  }
+
+  if (error) std::rethrow_exception(error);
+}
+
+std::vector<unsigned char>& ioBuffer()
+{
+  thread_local std::vector<unsigned char> buffer(1024 * 1024);
+  return buffer;
+}
 
 [[noreturn]] void fail(const std::string& what, const fs::path& path)
 {
@@ -86,7 +148,7 @@ VfsDigest hashFd(int fd, const fs::path& path)
   if (::lseek(fd, 0, SEEK_SET) < 0) fail("Unable to seek", path);
   blake3_hasher hasher;
   blake3_hasher_init(&hasher);
-  std::array<unsigned char, 1024 * 1024> buffer{};
+  auto& buffer = ioBuffer();
   for (;;) {
     const ssize_t count = ::read(fd, buffer.data(), buffer.size());
     if (count == 0) break;
@@ -276,37 +338,52 @@ Journal readJournal(const fs::path& path)
   return journal;
 }
 
-void copyVerified(const fs::path& source, const fs::path& destination,
-                  const fs::path& destinationRoot, const JournalFile& entry)
+fs::path temporaryPath(const fs::path& destination, const JournalFile& entry)
+{
+  return destination.parent_path() /
+      ("." + destination.filename().string() + ".fluorine-" +
+       hexDigest(entry.file.digest).substr(0, 16) + ".tmp");
+}
+
+// Creates the parent of a destination and makes sure that it did not end up
+// outside of the configured root. Adds every directory whose entries may have
+// changed to `touched`.
+void prepareDestinationParent(const fs::path& parent, const fs::path& resolvedRoot,
+                              std::set<fs::path>& touched)
 {
   std::error_code ec;
-  fs::create_directories(destination.parent_path(), ec);
+  fs::create_directories(parent, ec);
   if (ec) throw std::runtime_error("Unable to create destination directory: " + ec.message());
-  const fs::path resolvedParent = fs::weakly_canonical(destination.parent_path(), ec);
+  const fs::path resolvedParent = fs::weakly_canonical(parent, ec);
   if (ec) throw std::runtime_error("Unable to resolve promotion destination parent: " + ec.message());
-  const fs::path resolvedRoot = fs::weakly_canonical(destinationRoot, ec);
-  if (ec) throw std::runtime_error("Unable to resolve promotion destination root: " + ec.message());
   const fs::path contained = resolvedParent.lexically_relative(resolvedRoot);
   if (contained.is_absolute() ||
       (!contained.empty() && *contained.begin() == "..")) {
     throw std::runtime_error("Promotion destination escaped its configured root: " +
-                             destination.string());
+                             parent.string());
   }
 
+  fs::path directory = resolvedParent;
+  while (touched.insert(directory).second && directory != resolvedRoot) {
+    directory = directory.parent_path();
+  }
+}
+
+// Writes the staged file next to its destination and makes it durable. The
+// destination itself is not touched yet.
+void copyToTemporary(const fs::path& source, const fs::path& temp,
+                     const JournalFile& entry)
+{
   Fd input(::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
   if (input.get() < 0) fail("Unable to open promotion source", source);
   struct stat sourceStat {};
   if (::fstat(input.get(), &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode)) {
     throw std::runtime_error("Promotion source is not a regular file: " + source.string());
   }
-  if (static_cast<uint64_t>(sourceStat.st_size) != entry.file.size ||
-      hashFd(input.get(), source) != entry.file.digest) {
+  if (static_cast<uint64_t>(sourceStat.st_size) != entry.file.size) {
     throw std::runtime_error("Promotion source no longer matches its journal: " + source.string());
   }
 
-  const fs::path temp = destination.parent_path() /
-      ("." + destination.filename().string() + ".fluorine-" +
-       hexDigest(entry.file.digest).substr(0, 16) + ".tmp");
   struct stat oldTemp {};
   if (::lstat(temp.c_str(), &oldTemp) == 0) {
     if (!S_ISREG(oldTemp.st_mode) || ::unlink(temp.c_str()) != 0) {
@@ -316,37 +393,108 @@ void copyVerified(const fs::path& source, const fs::path& destination,
   } else if (errno != ENOENT) {
     fail("Unable to inspect promotion temporary file", temp);
   }
-  Fd output(::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+  Fd output(::open(temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
                    entry.file.mode == 0 ? 0600 : entry.file.mode));
   if (output.get() < 0) fail("Unable to create promotion temporary file", temp);
   try {
-    if (::lseek(input.get(), 0, SEEK_SET) < 0) fail("Unable to seek promotion source", source);
-    std::array<unsigned char, 1024 * 1024> buffer{};
-    for (;;) {
-      const ssize_t count = ::read(input.get(), buffer.data(), buffer.size());
-      if (count == 0) break;
-      if (count < 0) fail("Unable to read promotion source", source);
-      ssize_t offset = 0;
-      while (offset < count) {
-        const ssize_t written = ::write(output.get(), buffer.data() + offset,
-                                        static_cast<size_t>(count - offset));
-        if (written < 0) fail("Unable to write promotion destination", temp);
-        offset += written;
+    // Share the data blocks where the filesystem can (btrfs, XFS), so large
+    // files are not written a second time.
+    if (::ioctl(output.get(), FICLONE, input.get()) != 0) {
+      if (::lseek(input.get(), 0, SEEK_SET) < 0) fail("Unable to seek promotion source", source);
+      auto& buffer = ioBuffer();
+      for (;;) {
+        const ssize_t count = ::read(input.get(), buffer.data(), buffer.size());
+        if (count == 0) break;
+        if (count < 0) fail("Unable to read promotion source", source);
+        ssize_t offset = 0;
+        while (offset < count) {
+          const ssize_t written = ::write(output.get(), buffer.data() + offset,
+                                          static_cast<size_t>(count - offset));
+          if (written < 0) fail("Unable to write promotion destination", temp);
+          offset += written;
+        }
       }
+    }
+    // Checking the copy covers the source as well: a source that changed since
+    // the journal was written cannot produce the journaled digest.
+    if (hashFd(output.get(), temp) != entry.file.digest) {
+      throw std::runtime_error("Promoted file failed BLAKE3 verification: " + source.string());
     }
     ::fchmod(output.get(), entry.file.mode == 0 ? 0600 : entry.file.mode);
     const timespec times[2] = {sourceStat.st_atim, sourceStat.st_mtim};
     ::futimens(output.get(), times);
     if (::fsync(output.get()) != 0) fail("Unable to sync promotion destination", temp);
-    if (::rename(temp.c_str(), destination.c_str()) != 0) fail("Unable to install promoted file", destination);
   } catch (...) {
     ::unlink(temp.c_str());
     throw;
   }
-  fsyncDirectory(destination.parent_path());
-  if (hashStableFile(destination) != entry.file.digest) {
-    throw std::runtime_error("Promoted file failed BLAKE3 verification: " + destination.string());
+}
+
+// Installs journaled files. The order is what makes this crash-safe: every copy
+// is durable before the first destination changes, and every directory is
+// durable before the caller removes the staged originals and their journal.
+// `installed` lists files that an interrupted run already put in place, whose
+// directories may not have been synced.
+void installFiles(const fs::path& staging, const Journal& journal,
+                  const std::vector<const JournalFile*>& entries,
+                  const std::vector<const JournalFile*>& installed)
+{
+  if (entries.empty() && installed.empty()) return;
+
+  std::error_code ec;
+  const fs::path resolvedRoot = fs::weakly_canonical(journal.destination, ec);
+  if (ec) throw std::runtime_error("Unable to resolve promotion destination root: " + ec.message());
+
+  std::vector<fs::path> destinations;
+  destinations.reserve(entries.size());
+  std::set<fs::path> parents;
+  for (const JournalFile* entry : entries) {
+    destinations.push_back(journal.destination / entry->file.relative_path);
+    parents.insert(destinations.back().parent_path());
   }
+  for (const JournalFile* entry : installed) {
+    parents.insert((journal.destination / entry->file.relative_path).parent_path());
+  }
+  std::set<fs::path> touched;
+  for (const fs::path& parent : parents) {
+    prepareDestinationParent(parent, resolvedRoot, touched);
+  }
+
+  try {
+    forEachParallel(entries.size(), [&](size_t i) {
+      copyToTemporary(staging / entries[i]->file.relative_path,
+                      temporaryPath(destinations[i], *entries[i]), *entries[i]);
+    });
+  } catch (...) {
+    for (size_t i = 0; i < entries.size(); ++i) {
+      ::unlink(temporaryPath(destinations[i], *entries[i]).c_str());
+    }
+    throw;
+  }
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const fs::path temp = temporaryPath(destinations[i], *entries[i]);
+    if (::rename(temp.c_str(), destinations[i].c_str()) != 0) {
+      const int error = errno;
+      for (size_t j = i; j < entries.size(); ++j) {
+        ::unlink(temporaryPath(destinations[j], *entries[j]).c_str());
+      }
+      errno = error;
+      fail("Unable to install promoted file", destinations[i]);
+    }
+  }
+
+  const std::vector<fs::path> directories(touched.begin(), touched.end());
+  forEachParallel(directories.size(), [&](size_t i) {
+    fsyncDirectory(directories[i]);
+  });
+
+  forEachParallel(entries.size(), [&](size_t i) {
+    if (hashStableFile(destinations[i]) != entries[i]->file.digest) {
+      throw std::runtime_error("Promoted file failed BLAKE3 verification: " +
+                               destinations[i].string());
+    }
+  });
 }
 
 bool hasPayload(const fs::path& staging)
@@ -467,21 +615,28 @@ std::optional<Journal> buildJournal(const fs::path& staging,
     if (ec || !safeRelative(relative)) {
       throw std::runtime_error("Unsafe staging path: " + it->path().string());
     }
-    struct stat st {};
     JournalFile entry;
     entry.file.relative_path = relative.generic_string();
-    entry.file.digest = hashStableFile(it->path(), &st);
-    entry.file.size = static_cast<uint64_t>(st.st_size);
-    entry.file.mode = static_cast<unsigned int>(st.st_mode) & 07777;
-    entry.previous = existingDigest(journal.destination / relative);
-    if (requireMissingOrIdenticalDestination && entry.previous &&
-        *entry.previous != entry.file.digest) {
-      if (conflictingPath != nullptr) *conflictingPath = entry.file.relative_path;
-      return std::nullopt;
-    }
     journal.files.push_back(std::move(entry));
   }
   if (ec) throw std::runtime_error("Unable to enumerate staging directory: " + ec.message());
+
+  forEachParallel(journal.files.size(), [&](size_t i) {
+    JournalFile& entry = journal.files[i];
+    struct stat st {};
+    entry.file.digest = hashStableFile(staging / entry.file.relative_path, &st);
+    entry.file.size = static_cast<uint64_t>(st.st_size);
+    entry.file.mode = static_cast<unsigned int>(st.st_mode) & 07777;
+    entry.previous = existingDigest(journal.destination / entry.file.relative_path);
+  });
+  if (requireMissingOrIdenticalDestination) {
+    for (const JournalFile& entry : journal.files) {
+      if (entry.previous && *entry.previous != entry.file.digest) {
+        if (conflictingPath != nullptr) *conflictingPath = entry.file.relative_path;
+        return std::nullopt;
+      }
+    }
+  }
   return journal;
 }
 
@@ -514,33 +669,60 @@ StagingPromotionResult replay(const fs::path& staging, const Journal& journal,
         ? archiveConflict(staging, &journal, reason)
         : existingRecovery;
   };
-  for (const JournalFile& entry : journal.files) {
+  enum class Action { Install, AlreadyInstalled, Escaped, Conflict };
+  std::vector<Action> actions(journal.files.size(), Action::Conflict);
+  forEachParallel(journal.files.size(), [&](size_t i) {
+    const JournalFile& entry = journal.files[i];
     const fs::path source = staging / entry.file.relative_path;
     const fs::path destination = journal.destination / entry.file.relative_path;
     if (!parentContainedBy(source, staging) ||
         !parentContainedBy(destination, journal.destination)) {
-      const std::string reason = "A journaled VFS path escaped its configured root. The data was preserved and launch was blocked.";
-      block(reason);
-      return result;
+      actions[i] = Action::Escaped;
+      return;
     }
     const auto destinationDigest = existingDigest(destination);
     if (destinationDigest && *destinationDigest == entry.file.digest) {
-      result.files.push_back(entry.file);
-      continue;
+      actions[i] = Action::AlreadyInstalled;
+      return;
     }
     const auto sourceDigest = existingDigest(source);
     const bool destinationIsPrevious = entry.previous
         ? destinationDigest && *destinationDigest == *entry.previous
         : !destinationDigest;
-    if (!sourceDigest || *sourceDigest != entry.file.digest || !destinationIsPrevious) {
-      const std::string reason = "Fluorine could not safely replay a staged write for " +
-                                 entry.file.relative_path +
-                                 ". Both versions were preserved; resolve them before launching.";
-      block(reason);
-      return result;
+    if (sourceDigest && *sourceDigest == entry.file.digest && destinationIsPrevious) {
+      actions[i] = Action::Install;
     }
-    copyVerified(source, destination, journal.destination, entry);
-    result.files.push_back(entry.file);
+  });
+
+  // Files listed before the first problem are still promoted, everything from
+  // there on is preserved for the user.
+  const auto problem = std::find_if(actions.begin(), actions.end(), [](Action action) {
+    return action == Action::Escaped || action == Action::Conflict;
+  });
+  const auto usable = static_cast<size_t>(problem - actions.begin());
+  std::vector<const JournalFile*> install;
+  std::vector<const JournalFile*> installed;
+  for (size_t i = 0; i < usable; ++i) {
+    (actions[i] == Action::Install ? install : installed).push_back(&journal.files[i]);
+  }
+  installFiles(staging, journal, install, installed);
+  for (size_t i = 0; i < usable; ++i) {
+    result.files.push_back(journal.files[i].file);
+  }
+  if (problem != actions.end()) {
+    // An interrupted run may have left copies of these behind.
+    for (size_t i = usable; i < actions.size(); ++i) {
+      if (actions[i] == Action::Conflict) {
+        ::unlink(temporaryPath(journal.destination / journal.files[i].file.relative_path,
+                               journal.files[i]).c_str());
+      }
+    }
+    block(*problem == Action::Escaped
+              ? "A journaled VFS path escaped its configured root. The data was preserved and launch was blocked."
+              : "Fluorine could not safely replay a staged write for " +
+                    journal.files[usable].file.relative_path +
+                    ". Both versions were preserved; resolve them before launching.");
+    return result;
   }
   if (removeStaging) {
     std::error_code ec;

@@ -54,6 +54,7 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include "shared/fileentry.h"
 #include "shared/filesorigin.h"
 #include "shared/windows_error.h"
+#include "thread_utils.h"
 #include "viewmarkingscrollbar.h"
 
 #include <sys/stat.h>
@@ -73,6 +74,81 @@ static QString TruncateString(const QString& text)
 
   return new_text;
 }
+
+namespace
+{
+
+// what the plugin list needs from the header of a plugin
+struct PluginHeader
+{
+  uint32_t headerFlags = 0;
+  bool isDummy         = false;
+  int formVersion      = 0;
+  float headerVersion  = 0.0f;
+  QString author;
+  QString description;
+  std::vector<QString> masters;
+};
+
+// Reads the header of a plugin, or returns the one read earlier if the file hasn't
+// changed. The list is rebuilt on every refresh, twice after running a program, and
+// opening thousands of plugins each time freezes the window.
+//
+// Can be called from several threads. Throws if the plugin is invalid.
+PluginHeader readPluginHeader(const QString& path)
+{
+  struct CachedHeader
+  {
+    dev_t device;
+    ino_t inode;
+    off_t size;
+    timespec modified;
+    timespec changed;
+    PluginHeader header;
+  };
+  static std::mutex mutex;
+  static std::unordered_map<QString, CachedHeader> cache;
+
+  const std::string file = path.toStdString();
+  struct stat st = {};
+  const bool hasStat = (::stat(file.c_str(), &st) == 0);
+
+  if (hasStat) {
+    std::scoped_lock const lock(mutex);
+    const auto itor = cache.find(path);
+    if (itor != cache.end()) {
+      const CachedHeader& c = itor->second;
+      if (c.device == st.st_dev && c.inode == st.st_ino && c.size == st.st_size &&
+          c.modified.tv_sec == st.st_mtim.tv_sec &&
+          c.modified.tv_nsec == st.st_mtim.tv_nsec &&
+          c.changed.tv_sec == st.st_ctim.tv_sec &&
+          c.changed.tv_nsec == st.st_ctim.tv_nsec) {
+        return c.header;
+      }
+    }
+  }
+
+  const ESP::File esp(file);
+  PluginHeader header;
+  header.headerFlags   = esp.headerFlags();
+  header.isDummy       = esp.isDummy();
+  header.formVersion   = esp.formVersion();
+  header.headerVersion = esp.headerVersion();
+  header.author        = QString::fromLatin1(esp.author().c_str());
+  header.description   = QString::fromLatin1(esp.description().c_str());
+  for (const auto& master : esp.masters()) {
+    header.masters.push_back(QString::fromStdString(master));
+  }
+
+  if (hasStat) {
+    std::scoped_lock const lock(mutex);
+    cache.insert_or_assign(path, CachedHeader{st.st_dev, st.st_ino, st.st_size,
+                                              st.st_mtim, st.st_ctim, header});
+  }
+  return header;
+}
+
+}  // namespace
 
 PluginList::PluginList(OrganizerCore& organizer)
     : QAbstractItemModel(&organizer), m_Organizer(organizer), m_FontMetrics(QFont())
@@ -301,6 +377,44 @@ void PluginList::refresh(const QString& profileName,
     }
   }
 
+  // Sorted, so that the archives of a plugin are next to each other.
+  std::vector<std::pair<QString, QString>> sortedArchives;
+  sortedArchives.reserve(archiveCandidates.size());
+  for (const QString& archiveName : archiveCandidates) {
+    sortedArchives.emplace_back(archiveName.toCaseFolded(), archiveName);
+  }
+  std::sort(sortedArchives.begin(), sortedArchives.end());
+
+  // Read the headers that changed since the last refresh from several threads,
+  // the loop below then finds them in the cache.
+  struct PluginFile
+  {
+    QString fullPath;
+    bool parseHeader = false;
+  };
+  std::unordered_map<const FileEntry*, PluginFile> pluginFiles;
+  pluginFiles.reserve(availablePlugins.size());
+  for (const auto& entry : availablePlugins) {
+    // ask here, the game can be a Python plugin
+    const bool parseHeader =
+        m_GamePlugin->parsePluginHeader(ToQString(entry.second->getName()));
+    pluginFiles.emplace(entry.second.get(), PluginFile{{}, parseHeader});
+  }
+  MOShared::parallelMap(
+      pluginFiles.begin(), pluginFiles.end(),
+      [](auto& item) {
+        item.second.fullPath = ToQString(item.first->getFullPath());
+        if (item.second.parseHeader) {
+          try {
+            readPluginHeader(item.second.fullPath);
+          } catch (const std::exception&) {
+            // reported when the plugin is added to the list
+          }
+        }
+      },
+      std::min(std::max<std::size_t>(m_Organizer.settings().refreshThreadCount(), 1),
+               pluginFiles.size()));
+
   for (const auto& entry : availablePlugins) {
     const FileEntryPtr& current = entry.second;
     const QString filename      = ToQString(current->getName());
@@ -323,14 +437,17 @@ void PluginList::refresh(const QString& profileName,
       QString iniPath = baseName + ".ini";
       bool hasIni     = baseDirectory.findFile(ToWString(iniPath)).get() != nullptr;
       std::set<QString> loadedArchives;
-      for (const auto& archiveName : archiveCandidates) {
-        if (archiveName.startsWith(baseName, Qt::CaseInsensitive)) {
-          loadedArchives.insert(archiveName);
-        }
+      const QString foldedBaseName = baseName.toCaseFolded();
+      for (auto itor = std::lower_bound(sortedArchives.begin(), sortedArchives.end(),
+                                        std::make_pair(foldedBaseName, QString()));
+           itor != sortedArchives.end() && itor->first.startsWith(foldedBaseName);
+           ++itor) {
+        loadedArchives.insert(itor->second);
       }
 
       QString originName     = ToQString(origin.getName());
-      const QString fullPath = ToQString(current->getFullPath());
+      const PluginFile& pluginFile = pluginFiles[current.get()];
+      const QString fullPath       = pluginFile.fullPath;
       unsigned int modIndex = ModInfo::getIndex(originName);
       if (modIndex != UINT_MAX) {
         ModInfo::Ptr modInfo = ModInfo::getByIndex(modIndex);
@@ -349,7 +466,7 @@ void PluginList::refresh(const QString& profileName,
         if (providerChanged || supportChanged) {
           ESPInfo refreshed(filename, forceLoaded, forceEnabled, forceDisabled,
                             originName, fullPath, hasIni, loadedArchives, support,
-                            m_GamePlugin->parsePluginHeader(filename));
+                            pluginFile.parseHeader);
           refreshed.enabled                  = info.enabled;
           refreshed.priority                 = info.priority;
           refreshed.modSelected              = info.modSelected;
@@ -368,7 +485,7 @@ void PluginList::refresh(const QString& profileName,
 
       m_ESPs.emplace_back(filename, forceLoaded, forceEnabled, forceDisabled,
                           originName, fullPath, hasIni, loadedArchives, support,
-                          m_GamePlugin->parsePluginHeader(filename));
+                          pluginFile.parseHeader);
       m_ESPs.rbegin()->priority = -1;
     } catch (const std::exception& e) {
       reportError(tr("failed to update esp info for file %1 (source id: %2), error: %3")
@@ -2129,27 +2246,25 @@ PluginList::ESPInfo::ESPInfo(const QString& name, bool forceLoaded, bool forceEn
     // copy in esptk truncates non-ASCII (ö, –), producing "file not found"
     // on paths like "Mörskom Estate" or "Official Master Files – Cleaned".
     // Pass UTF-8 bytes directly.
-    ESP::File file(parsePath.toStdString());
+    const PluginHeader file = readPluginHeader(parsePath);
     auto extension     = name.right(3).toLower();
     hasMasterExtension = (extension == "esm");
     hasLightExtension  = (extension == "esl");
-    const auto flags   = BethesdaPluginFlags::fromHeader(file.headerFlags(), support);
+    const auto flags   = BethesdaPluginFlags::fromHeader(file.headerFlags, support);
     isMasterFlagged    = flags.master;
     isLightFlagged     = flags.light;
     isMediumFlagged    = flags.medium;
     isOverlayFlagged   = flags.overlay;
     isBlueprintFlagged =
         flags.blueprint && (isMasterFlagged || hasMasterExtension || hasLightExtension);
-    hasNoRecords = file.isDummy();
+    hasNoRecords = file.isDummy;
 
-    formVersion   = file.formVersion();
-    headerVersion = file.headerVersion();
-    author        = QString::fromLatin1(file.author().c_str());
-    description   = QString::fromLatin1(file.description().c_str());
+    formVersion   = file.formVersion;
+    headerVersion = file.headerVersion;
+    author        = file.author;
+    description   = file.description;
 
-    for (auto&& m : file.masters()) {
-      masters.insert(QString::fromStdString(m));
-    }
+    masters.insert(file.masters.begin(), file.masters.end());
   } catch (const std::exception& e) {
     log::error("failed to parse plugin file {}: {}", fullPath, e.what());
     hasMasterExtension = false;

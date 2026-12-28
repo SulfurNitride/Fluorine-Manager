@@ -557,13 +557,9 @@ ModListView::ModCounters ModListView::counters() const
 {
   ModCounters c;
 
-  auto hasFlag = [](std::vector<ModInfo::EFlag> flags, ModInfo::EFlag filter) {
-    return std::find(flags.begin(), flags.end(), filter) != flags.end();
-  };
-
   for (unsigned int index = 0; index < ModInfo::getNumMods(); ++index) {
-    auto info        = ModInfo::getByIndex(index);
-    const auto flags = info->getFlags();
+    // don't ask for the flags here, that checks the conflicts of every mod
+    auto info = ModInfo::getByIndex(index);
 
     const bool enabled = m_core->currentProfile()->modEnabled(index);
     const bool visible = m_sortProxy->filterMatchesMod(info, enabled);
@@ -640,7 +636,7 @@ void ModListView::updateFomodReviewButton()
 {
   int count = 0;
   for (unsigned int index = 0; index < ModInfo::getNumMods(); ++index) {
-    if (ModInfo::getByIndex(index)->hasFlag(ModInfo::FLAG_FOMOD_REVIEW)) {
+    if (ModInfo::getByIndex(index)->needsFomodReview()) {
       ++count;
     }
   }

@@ -43,6 +43,8 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include <versioninfo.h>
 
 #include <QApplication>
+#include <QDirIterator>
+#include <QFile>
 #include <QMutexLocker>
 #include <QTimeZone>
 
@@ -249,6 +251,23 @@ void ModInfo::updateFromDisc(const QString& modsDirectory, OrganizerCore& core,
     }
     const QStringList modDirectories =
         ModDirectoryDiscovery::directModDirectories(cleanModsDir);
+
+    // The mods have to be created on this thread, one after the other. Have the
+    // system load the files they need from several threads first; with a cold disk
+    // cache, waiting for them one by one is most of the time spent here.
+    MOShared::parallelMap(
+        modDirectories.begin(), modDirectories.end(),
+        [&](const QString& modDirectory) {
+          const QString path = mods.filePath(modDirectory);
+          QDirIterator(path).hasNext();
+          QFile meta(path + "/meta.ini");
+          if (meta.open(QIODevice::ReadOnly)) {
+            meta.readAll();
+          }
+        },
+        std::min<std::size_t>(std::max<std::size_t>(refreshThreadCount, 1),
+                              modDirectories.size()));
+
     std::size_t managedCount = 0;
     for (const QString& modDirectory : modDirectories) {
       createFrom(QDir(mods.filePath(modDirectory)), core);

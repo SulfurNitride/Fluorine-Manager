@@ -63,6 +63,46 @@ bool DirCompareByName::operator()(const DirectoryEntry* lhs,
   return wcscasecmp(lhs->getName().c_str(), rhs->getName().c_str()) < 0;
 }
 
+bool FileLookupEqual::operator()(const DirectoryEntryFileKey& k,
+                                 const FileLookupEntry& e) const
+{
+  if (k.hash != e.hash) {
+    return false;
+  }
+
+  const std::wstring& name = e.file->getName();
+  return std::equal(name.begin(), name.end(), k.value.begin(), k.value.end(),
+                    [](wchar_t c, wchar_t lower) {
+                      return static_cast<wchar_t>(std::towlower(c)) == lower;
+                    });
+}
+
+ArchiveLoadOrder::ArchiveLoadOrder(const std::vector<std::wstring>& plugins)
+{
+  m_Order.reserve(plugins.size());
+  for (std::size_t i = 0; i < plugins.size(); ++i) {
+    m_Order.insert_or_assign(
+        ToLowerCopy(std::filesystem::path(plugins[i]).stem().wstring()),
+        static_cast<int>(i));
+  }
+}
+
+int ArchiveLoadOrder::find(const std::wstring& name) const
+{
+  // "plugin.bsa" and "plugin - anything.bsa" are loaded by "plugin". Plugin names
+  // can contain both separators; the last one in the load order wins.
+  int order = -1;
+  for (std::size_t i = 0; i < name.size(); ++i) {
+    if (name[i] == L'.' || name.compare(i, 3, L" - ") == 0) {
+      const auto itor = m_Order.find(name.substr(0, i));
+      if (itor != m_Order.end()) {
+        order = std::max(order, itor->second);
+      }
+    }
+  }
+  return order;
+}
+
 DirectoryEntry::DirectoryEntry(std::wstring name, DirectoryEntry* parent, int originID)
     : m_OriginConnection(new OriginConnection), m_Name(std::move(name)),
       m_Parent(parent), m_Populated(false), m_TopLevel(true)
@@ -151,7 +191,7 @@ void DirectoryEntry::addFromAllBSAs(const std::wstring& originName,
                                     const std::wstring& directory, int priority,
                                     const std::vector<std::wstring>& archives,
                                     const std::set<std::wstring>& enabledArchives,
-                                    const std::vector<std::wstring>& loadOrder,
+                                    const ArchiveLoadOrder& loadOrder,
                                     DirectoryStats& stats)
 {
   for (const auto& archive : archives) {
@@ -163,21 +203,7 @@ void DirectoryEntry::addFromAllBSAs(const std::wstring& originName,
     }
 
     const auto filenameLc = ToLowerCopy(filename);
-
-    int order = -1;
-
-    for (auto plugin : loadOrder) {
-      const auto pluginNameLc =
-          ToLowerCopy(std::filesystem::path(plugin).stem().wstring());
-
-      if (filenameLc.starts_with(pluginNameLc + L" - ") ||
-          filenameLc.starts_with(pluginNameLc + L".")) {
-        auto itor = std::find(loadOrder.begin(), loadOrder.end(), plugin);
-        if (itor != loadOrder.end()) {
-          order = std::distance(loadOrder.begin(), itor);
-        }
-      }
-    }
+    const int order       = loadOrder.find(filenameLc);
 
     addFromBSA(originName, directory, archivePath.wstring(), priority, order, stats);
   }
@@ -230,6 +256,10 @@ void DirectoryEntry::addFromBSA(const std::wstring& originName,
 
 void DirectoryEntry::propagateOrigin(int origin)
 {
+  if (m_LastPropagatedOrigin.load(std::memory_order_acquire) == origin) {
+    return;
+  }
+
   {
     std::scoped_lock lock(m_OriginsMutex);
     m_Origins.insert(origin);
@@ -238,6 +268,9 @@ void DirectoryEntry::propagateOrigin(int origin)
   if (m_Parent != nullptr) {
     m_Parent->propagateOrigin(origin);
   }
+
+  // only once the parents have it too
+  m_LastPropagatedOrigin.store(origin, std::memory_order_release);
 }
 
 bool DirectoryEntry::originExists(const std::wstring& name) const
@@ -265,7 +298,7 @@ int DirectoryEntry::anyOrigin() const
   bool ignore;
 
   for (const auto& item : m_FilesLookup) {
-    FileEntryPtr entry = m_FileRegister->getFile(item.second);
+    FileEntryPtr entry = m_FileRegister->getFile(item.index);
     if ((entry.get() != nullptr) && !entry->isFromArchive()) {
       return entry->getOrigin(ignore);
     }
@@ -331,7 +364,7 @@ const FileEntryPtr DirectoryEntry::findFile(const std::wstring& name,
   }
 
   if (iter != m_FilesLookup.end()) {
-    return m_FileRegister->getFile(iter->second);
+    return m_FileRegister->getFile(iter->index);
   } else {
     return FileEntryPtr();
   }
@@ -342,7 +375,7 @@ const FileEntryPtr DirectoryEntry::findFile(const DirectoryEntryFileKey& key) co
   auto iter = m_FilesLookup.find(key);
 
   if (iter != m_FilesLookup.end()) {
-    return m_FileRegister->getFile(iter->second);
+    return m_FileRegister->getFile(iter->index);
   } else {
     return FileEntryPtr();
   }
@@ -355,9 +388,11 @@ bool DirectoryEntry::hasFile(const std::wstring& name) const
 
 bool DirectoryEntry::containsArchive(std::wstring archiveName)
 {
+  // mods are added from several threads
+  std::scoped_lock lock(m_FilesMutex);
+
   for (const auto& item : m_FilesLookup) {
-    FileEntryPtr entry = m_FileRegister->getFile(item.second);
-    if (entry->isFromArchive(archiveName)) {
+    if (item.file->isFromArchive(archiveName)) {
       return true;
     }
   }
@@ -388,7 +423,7 @@ const FileEntryPtr DirectoryEntry::searchFile(const std::wstring& path,
     auto iter = m_FilesLookup.find(DirectoryEntryFileKey(ToLowerCopy(path)));
 
     if (iter != m_FilesLookup.end()) {
-      return m_FileRegister->getFile(iter->second);
+      return m_FileRegister->getFile(iter->index);
     } else if (directory != nullptr) {
       DirectoryEntry* temp = findSubDirectory(path);
       if (temp != nullptr) {
@@ -476,14 +511,14 @@ bool DirectoryEntry::remove(const std::wstring& fileName, int* origin)
 
   if (iter != m_FilesLookup.end()) {
     if (origin != nullptr) {
-      FileEntryPtr entry = m_FileRegister->getFile(iter->second);
+      FileEntryPtr entry = m_FileRegister->getFile(iter->index);
       if (entry.get() != nullptr) {
         bool ignore;
         *origin = entry->getOrigin(ignore);
       }
     }
 
-    b = m_FileRegister->removeFile(iter->second);
+    b = m_FileRegister->removeFile(iter->index);
   }
 
   return b;
@@ -534,19 +569,18 @@ FileEntryPtr DirectoryEntry::insert(std::wstring_view fileName, FilesOrigin& ori
     });
 
     if (itor != m_FilesLookup.end()) {
+      const FileIndex index = itor->index;
       lock.unlock();
       ++stats.fileExists;
-      fe = m_FileRegister->getFile(itor->second);
+      fe = m_FileRegister->getFile(index);
     } else {
       ++stats.fileCreate;
       fe = m_FileRegister->createFile(std::wstring(fileName.begin(), fileName.end()),
                                       this, stats);
 
       elapsed(stats.addFileTimes, [&] {
-        addFileToList(std::move(key.value), fe->getIndex());
+        addFileToList(key.hash, *fe);
       });
-
-      // fileNameLower has moved from this point
     }
   }
 
@@ -578,19 +612,18 @@ FileEntryPtr DirectoryEntry::insert(env::File& file, FilesOrigin& origin,
     });
 
     if (itor != m_FilesLookup.end()) {
+      const FileIndex index = itor->index;
       lock.unlock();
       ++stats.fileExists;
-      fe = m_FileRegister->getFile(itor->second);
+      fe = m_FileRegister->getFile(index);
     } else {
       ++stats.fileCreate;
       fe = m_FileRegister->createFile(std::move(file.name), this, stats);
       // file.name has been moved from this point
 
       elapsed(stats.addFileTimes, [&] {
-        addFileToList(std::move(key.value), fe->getIndex());
+        addFileToList(key.hash, *fe);
       });
-
-      // file.lcname has been moved from this point
     }
   }
 
@@ -796,7 +829,7 @@ DirectoryEntry* DirectoryEntry::getSubDirectoryRecursive(const std::wstring& pat
 void DirectoryEntry::removeDirRecursive()
 {
   while (!m_FilesLookup.empty()) {
-    m_FileRegister->removeFile(m_FilesLookup.begin()->second);
+    m_FileRegister->removeFile(m_FilesLookup.begin()->index);
   }
 
   for (DirectoryEntry* entry : m_SubDirectories) {
@@ -837,8 +870,8 @@ void DirectoryEntry::removeDirectoryFromList(SubDirectories::iterator itor)
 void DirectoryEntry::removeFileFromList(FileIndex index)
 {
   auto iter = std::find_if(m_FilesLookup.begin(), m_FilesLookup.end(),
-                           [&index](auto&& pair) {
-                             return pair.second == index;
+                           [&index](auto&& entry) {
+                             return entry.index == index;
                            });
 
   if (iter == m_FilesLookup.end()) {
@@ -860,7 +893,7 @@ void DirectoryEntry::removeFileFromList(FileIndex index)
 void DirectoryEntry::removeFilesFromList(const std::set<FileIndex>& indices)
 {
   for (auto iter = m_FilesLookup.begin(); iter != m_FilesLookup.end();) {
-    if (indices.contains(iter->second)) {
+    if (indices.contains(iter->index)) {
       iter = m_FilesLookup.erase(iter);
     } else {
       ++iter;
@@ -868,27 +901,25 @@ void DirectoryEntry::removeFilesFromList(const std::set<FileIndex>& indices)
   }
 }
 
-void DirectoryEntry::addFileToList(std::wstring fileNameLower, FileIndex index)
+void DirectoryEntry::addFileToList(std::size_t nameHash, const FileEntry& file)
 {
-  m_FilesLookup.emplace(std::move(fileNameLower), index);
+  m_FilesLookup.insert({nameHash, &file, file.getIndex()});
 }
 
 std::vector<FileIndex> DirectoryEntry::sortedFileIndices() const
 {
-  std::vector<const FilesLookup::value_type*> ordered;
+  std::vector<std::pair<std::wstring, FileIndex>> ordered;
   ordered.reserve(m_FilesLookup.size());
   for (const auto& entry : m_FilesLookup) {
-    ordered.push_back(&entry);
+    ordered.emplace_back(ToLowerCopy(entry.file->getName()), entry.index);
   }
 
-  std::sort(ordered.begin(), ordered.end(), [](const auto* lhs, const auto* rhs) {
-    return lhs->first.value < rhs->first.value;
-  });
+  std::sort(ordered.begin(), ordered.end());
 
   std::vector<FileIndex> result;
   result.reserve(ordered.size());
-  for (const auto* entry : ordered) {
-    result.push_back(entry->second);
+  for (const auto& entry : ordered) {
+    result.push_back(entry.second);
   }
   return result;
 }

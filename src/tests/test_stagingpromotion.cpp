@@ -8,9 +8,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 
@@ -225,4 +227,59 @@ TEST(StagingPromotion, PreservesBothSidesOnReplayConflict)
   EXPECT_EQ(readFile(result.recovery_path / "destination/config/conflict.ini"),
             "unexpected");
   EXPECT_EQ(readFile(destination / "config/conflict.ini"), "unexpected");
+}
+
+TEST(StagingPromotion, PromotesManyFilesAcrossNewAndExistingFolders)
+{
+  TempRoot temp;
+  const fs::path staging = temp.path() / "VFS_staging";
+  const fs::path destination = temp.path() / "overwrite";
+  constexpr int count = 500;
+  const auto name = [](int i) {
+    return "cache/" + std::to_string(i % 7) + "/deep/" + std::to_string(i) + ".bin";
+  };
+  for (int i = 0; i < count; ++i) {
+    writeFile(staging / name(i), "new " + std::to_string(i));
+    if (i % 3 == 0) writeFile(destination / name(i), "old");
+  }
+  writeFile(destination / "cache/untouched.bin", "untouched");
+  ASSERT_EQ(::chmod((staging / name(1)).c_str(), 0600), 0);
+  const auto modified = fs::last_write_time(staging / name(1)) - std::chrono::hours(5);
+  fs::last_write_time(staging / name(1), modified);
+
+  const auto result = StagingPromotion::promote(staging, destination);
+  ASSERT_EQ(result.status, StagingPromotionStatus::Promoted);
+  ASSERT_EQ(result.files.size(), static_cast<size_t>(count));
+  for (int i = 0; i < count; ++i) {
+    EXPECT_EQ(readFile(destination / name(i)), "new " + std::to_string(i));
+  }
+  EXPECT_EQ(readFile(destination / "cache/untouched.bin"), "untouched");
+  EXPECT_EQ(fs::status(destination / name(1)).permissions(), fs::perms(0600));
+  EXPECT_EQ(fs::last_write_time(destination / name(1)), modified);
+  EXPECT_FALSE(fs::exists(staging));
+
+  // no temporary files are left behind
+  size_t files = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(destination)) {
+    if (entry.is_regular_file()) ++files;
+  }
+  EXPECT_EQ(files, static_cast<size_t>(count) + 1);
+}
+
+TEST(StagingPromotion, KeepsStagingWhenAFileCannotBeInstalled)
+{
+  TempRoot temp;
+  const fs::path staging = temp.path() / "VFS_staging";
+  const fs::path destination = temp.path() / "overwrite";
+  for (int i = 0; i < 40; ++i) {
+    writeFile(staging / ("a/" + std::to_string(i) + ".ini"), "staged");
+  }
+  writeFile(staging / "b/c.ini", "staged");
+  // a file is in the way of the folder that c.ini needs
+  writeFile(destination / "b", "not a folder");
+
+  EXPECT_THROW(StagingPromotion::promote(staging, destination), std::runtime_error);
+  EXPECT_EQ(readFile(staging / "b/c.ini"), "staged");
+  EXPECT_EQ(readFile(staging / "a/0.ini"), "staged");
+  EXPECT_EQ(readFile(destination / "b"), "not a folder");
 }

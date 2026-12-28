@@ -5,6 +5,7 @@
 
 #include <uibase/filesystemutilities.h>
 
+#include <array>
 #include <deque>
 #include <limits>
 #include <mutex>
@@ -77,6 +78,14 @@ ArchiveNamePool& archiveNames()
 }
 }
 
+std::mutex& FileEntry::originsMutex() const
+{
+  // No function locks two entries at once, so sharing a mutex between entries
+  // cannot deadlock.
+  static std::array<std::mutex, 256> mutexes;
+  return mutexes[m_Index % mutexes.size()];
+}
+
 DataArchiveOrigin::DataArchiveOrigin(std::wstring name, int order)
     : nameID_(archiveNames().intern(std::move(name))), order_(order)
 {}
@@ -99,7 +108,7 @@ FileEntry::FileEntry(FileIndex index, std::wstring name, DirectoryEntry* parent)
 void FileEntry::addOrigin(OriginID origin, FILETIME fileTime, std::wstring_view archive,
                           int order)
 {
-  std::scoped_lock lock(m_OriginsMutex);
+  std::scoped_lock lock(originsMutex());
 
   if (m_Parent != nullptr) {
     m_Parent->propagateOrigin(origin);
@@ -165,7 +174,7 @@ void FileEntry::addOrigin(OriginID origin, FILETIME fileTime, std::wstring_view 
 
 bool FileEntry::removeOrigin(OriginID origin)
 {
-  std::scoped_lock lock(m_OriginsMutex);
+  std::scoped_lock lock(originsMutex());
 
   if (m_Origin == origin) {
     if (!m_Alternatives.empty()) {
@@ -221,7 +230,12 @@ bool FileEntry::removeOrigin(OriginID origin)
 
 void FileEntry::sortOrigins()
 {
-  std::scoped_lock lock(m_OriginsMutex);
+  std::scoped_lock lock(originsMutex());
+
+  if (m_Alternatives.empty()) {
+    // most files come from a single mod
+    return;
+  }
 
   m_Alternatives.emplace_back(m_Origin, m_Archive);
 
@@ -267,7 +281,7 @@ void FileEntry::sortOrigins()
 
 bool FileEntry::isFromArchive(std::wstring archiveName) const
 {
-  std::scoped_lock lock(m_OriginsMutex);
+  std::scoped_lock lock(originsMutex());
 
   if (archiveName.empty()) {
     return m_Archive.isValid();
@@ -290,7 +304,7 @@ std::wstring FileEntry::getFullPath(OriginID originID) const
 {
   std::wstring result;
   {
-    std::scoped_lock lock(m_OriginsMutex);
+    std::scoped_lock lock(originsMutex());
 
     if (originID == InvalidOriginID) {
       bool ignore = false;

@@ -289,19 +289,30 @@ Folder::Ptr Folder::addFolderFromFile(std::string filePath, BSAUInt size,
                                       FO4TextureHeader header,
                                       std::vector<FO4TextureChunk>& texChunks)
 {
-  std::filesystem::path file = archivePath(filePath);
+  std::replace(filePath.begin(), filePath.end(), '\\', '/');
+  const auto separator = filePath.rfind('/');
+  const std::string folderPath =
+      separator == std::string::npos ? std::string() : filePath.substr(0, separator);
 
-  Folder* tempFolder = new Folder();
+  if (m_LastFolder == nullptr || m_LastFolderPath != folderPath) {
+    const std::filesystem::path file(filePath);
+    Folder* tempFolder = new Folder();
 
-  tempFolder->m_NameHash = calculateBSAHash(filePath);
-  tempFolder->m_Name     = file.parent_path().string();
-  Folder::Ptr result     = addOrFindFolderInt(tempFolder);
+    tempFolder->m_NameHash = calculateBSAHash(filePath);
+    tempFolder->m_Name     = file.parent_path().string();
+    Folder::Ptr found      = addOrFindFolderInt(tempFolder);
 
-  if (result.get() != tempFolder) {
-    delete tempFolder;
+    if (found.get() != tempFolder) {
+      delete tempFolder;
+    }
+
+    m_LastFolderPath = folderPath;
+    m_LastFolder     = found;
   }
 
-  std::string fileName = file.filename().string();
+  const Folder::Ptr result = m_LastFolder;
+  const std::string fileName =
+      separator == std::string::npos ? filePath : filePath.substr(separator + 1);
 
   result->m_FileCount++;
   result->m_Files.push_back(File::Ptr(new File(fileName, result.get(), size, offset,

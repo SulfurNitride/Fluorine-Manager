@@ -168,6 +168,11 @@ private:
   BSAHash m_Offset;
   std::vector<Folder::Ptr> m_SubFolders;
   std::unordered_map<std::string, Folder::Ptr> m_SubFoldersByName;
+
+  // the folder of the last file added by addFolderFromFile(); archives list the
+  // files of a folder together
+  std::string m_LastFolderPath;
+  Folder::Ptr m_LastFolder;
   std::vector<File::Ptr> m_Files;
 
   mutable BSAULong m_OffsetWrite;

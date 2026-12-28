@@ -29,7 +29,7 @@ FileEntryPtr FileRegister::createFile(std::wstring name, DirectoryEntry* parent,
                                       DirectoryStats& stats)
 {
   const auto index = generateIndex();
-  auto p           = FileEntryPtr(new FileEntry(index, std::move(name), parent));
+  auto p           = boost::make_shared<FileEntry>(index, std::move(name), parent);
 
   {
     std::scoped_lock lock(m_Mutex);
@@ -83,7 +83,8 @@ void FileRegister::removeOrigin(FileIndex index, OriginID originID)
   std::unique_lock lock(m_Mutex);
 
   if (index < m_Files.size()) {
-    FileEntryPtr& p = m_Files[index];
+    // keeps the file alive until it's been removed from its directory
+    const FileEntryPtr p = m_Files[index];
 
     if (p) {
       if (p->removeOrigin(originID)) {

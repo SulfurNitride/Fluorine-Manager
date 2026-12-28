@@ -207,11 +207,13 @@ EErrorCode Archive::read(const char* fileName, bool testHashes)
           char* extension  = new char[4];
           m_File.read(extension, 4);
           BSAUInt dirHash = readType<BSAUInt>(m_File);
-          m_File.seekg(4, std::ios::cur);
+          // Not seekg(), which drops the read buffer: that would read the same
+          // block again for every file in the archive.
+          m_File.ignore(4);
           BSAHash offset       = readType<BSAHash>(m_File);
           BSAUInt packedSize   = readType<BSAUInt>(m_File);
           BSAUInt unpackedSize = readType<BSAUInt>(m_File);
-          m_File.seekg(4, std::ios::cur);
+          m_File.ignore(4);
           std::vector<FO4TextureChunk> dummy;
           Folder::Ptr newDir = m_RootFolder->addFolderFromFile(
               fileNames[i], packedSize, offset, unpackedSize, {}, dummy);

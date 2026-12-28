@@ -79,9 +79,12 @@ private:
   DataArchiveOrigin m_Archive;
   AlternativesVector m_Alternatives;
   DirectoryEntry* m_Parent;
-  mutable FILETIME m_FileTime;
+  mutable FILETIME m_FileTime{};
   uint64_t m_FileSize, m_CompressedFileSize;
-  mutable std::mutex m_OriginsMutex;
+
+  // protects the origin, archive and alternatives; shared with other entries
+  // because a large setup has hundreds of thousands of them
+  std::mutex& originsMutex() const;
 
   bool recurseParents(std::wstring& path, const DirectoryEntry* parent) const;
 };

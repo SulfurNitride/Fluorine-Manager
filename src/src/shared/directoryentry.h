@@ -46,6 +46,57 @@ struct hash<MOShared::DirectoryEntryFileKey>
 namespace MOShared
 {
 
+// the files of a directory, by lowercase name. Entries refer to the name stored
+// in the FileEntry instead of having their own copy
+struct FileLookupEntry
+{
+  std::size_t hash;
+  const FileEntry* file;
+  FileIndex index;
+};
+
+struct FileLookupHash
+{
+  using is_transparent = void;
+
+  std::size_t operator()(const FileLookupEntry& e) const noexcept { return e.hash; }
+  std::size_t operator()(const DirectoryEntryFileKey& k) const noexcept
+  {
+    return k.hash;
+  }
+};
+
+struct FileLookupEqual
+{
+  using is_transparent = void;
+
+  bool operator()(const FileLookupEntry& a, const FileLookupEntry& b) const
+  {
+    return a.file == b.file;
+  }
+
+  bool operator()(const DirectoryEntryFileKey& k, const FileLookupEntry& e) const;
+  bool operator()(const FileLookupEntry& e, const DirectoryEntryFileKey& k) const
+  {
+    return (*this)(k, e);
+  }
+};
+
+// finds the position in the load order of the plugin that loads an archive
+class ArchiveLoadOrder
+{
+public:
+  ArchiveLoadOrder() = default;
+  explicit ArchiveLoadOrder(const std::vector<std::wstring>& plugins);
+
+  // -1 if no plugin loads this archive
+  int find(const std::wstring& lowercaseArchiveName) const;
+
+private:
+  // lowercase plugin names without their extension
+  std::unordered_map<std::wstring, int> m_Order;
+};
+
 struct DirCompareByName
 {
   bool operator()(const DirectoryEntry* a, const DirectoryEntry* b) const;
@@ -92,7 +143,7 @@ public:
   void addFromAllBSAs(const std::wstring& originName, const std::wstring& directory,
                       int priority, const std::vector<std::wstring>& archives,
                       const std::set<std::wstring>& enabledArchives,
-                      const std::vector<std::wstring>& loadOrder,
+                      const ArchiveLoadOrder& loadOrder,
                       DirectoryStats& stats);
 
   void addFromBSA(const std::wstring& originName, const std::wstring& directory,
@@ -206,7 +257,8 @@ public:
   void dump(const std::wstring& file) const;
 
 private:
-  using FilesLookup          = std::unordered_map<DirectoryEntryFileKey, FileIndex>;
+  using FilesLookup =
+      std::unordered_set<FileLookupEntry, FileLookupHash, FileLookupEqual>;
   using SubDirectoriesLookup = std::unordered_map<std::wstring, DirectoryEntry*>;
 
   boost::shared_ptr<FileRegister> m_FileRegister;
@@ -219,6 +271,12 @@ private:
 
   DirectoryEntry* m_Parent;
   std::set<OriginID> m_Origins;
+
+  // The last origin added to m_Origins of this directory and all its parents.
+  // A mod adds its files directory by directory, so this saves locking every
+  // parent for almost every file.
+  std::atomic<OriginID> m_LastPropagatedOrigin{InvalidOriginID};
+
   bool m_Populated;
   bool m_TopLevel;
   mutable std::mutex m_SubDirMutex;
@@ -257,7 +315,7 @@ private:
   void addDirectoryToList(DirectoryEntry* e, std::wstring nameLc);
   void removeDirectoryFromList(SubDirectories::iterator itor);
 
-  void addFileToList(std::wstring fileNameLower, FileIndex index);
+  void addFileToList(std::size_t nameHash, const FileEntry& file);
   void removeFileFromList(FileIndex index);
   void removeFilesFromList(const std::set<FileIndex>& indices);
   std::vector<FileIndex> sortedFileIndices() const;

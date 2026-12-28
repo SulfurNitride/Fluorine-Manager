@@ -287,6 +287,7 @@ public:
    * @return a list of flags for this mod
    */
   std::vector<EFlag> getFlags() const override;
+  bool needsFomodReview() const override;
 
   /**
    * @return an indicator if and how this mod should be highlighted by the UI
