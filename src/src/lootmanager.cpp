@@ -10,6 +10,9 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -29,18 +32,20 @@
 namespace
 {
 
-// LOOT 0.29.2 updated to Qt 6.11.1 and stopped bundling icuuc.dll. The
-// upstream changelog says it is supplied by Wine 11.5+, but older Proton
-// builds do not consistently provide it. 0.29.1 includes the DLL and is the
-// last selected LOOT release whose Windows archive bundles icuuc.dll. Keep
-// the immutable release asset and its GitHub-published digest together so
-// "latest" cannot silently regress managed installs.
+// LOOT 0.29.2 stopped bundling icuuc.dll, which its Qt6Core.dll imports. Wine
+// 11.5+ supplies it, but older Protons and Valve's builds may not. Protons that
+// ship the DLL get the latest LOOT release. All others get 0.29.1, the last
+// release that bundles it.
 constexpr auto LootVersion = "0.29.1";
 constexpr auto LootAssetName = "loot_0.29.1-win64.7z";
 constexpr auto LootAssetUrl =
     "https://github.com/loot/loot/releases/download/0.29.1/loot_0.29.1-win64.7z";
 constexpr auto LootAssetSha256 =
     "699dbb1157e26cbd8b8758632b8370bbb372759c9a00ffd9a4300a05f3409837";
+constexpr auto LootLatestReleaseUrl =
+    "https://api.github.com/repos/loot/loot/releases/latest";
+constexpr auto LootDownloadPrefix =
+    "https://github.com/loot/loot/releases/download/";
 constexpr auto LootVersionMarker = ".fluorine-loot-version";
 
 using HttpGet = std::function<QByteArray(
@@ -74,6 +79,11 @@ QByteArray httpGet(const QString& url, const std::atomic_bool* cancelFlag,
   req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                    QNetworkRequest::NoLessSafeRedirectPolicy);
   req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+
+  // In-memory requests are small metadata lookups. Do not let a stalled one
+  // hold up sorting.
+  if (destFile.isEmpty())
+    req.setTransferTimeout(10000);
 
   QNetworkReply* reply = mgr.get(req);
   QEventLoop loop;
@@ -176,25 +186,25 @@ QString findFileInDir(const QString& dir, const QString& name)
   return {};
 }
 
-bool isLootInstallCompatible(const QString& installDir,
-                             const QString& requiredVersion)
+// The version of a usable managed install, or empty.
+QString installedLootVersion(const QString& installDir)
 {
   const QFileInfo rootInfo(installDir);
   if (!rootInfo.isDir() || rootInfo.isSymLink())
-    return false;
+    return {};
 
   const QFileInfo exeInfo(QDir(installDir).filePath("LOOT.exe"));
   if (!exeInfo.isFile() || exeInfo.isSymLink())
-    return false;
+    return {};
 
   const QString markerPath = QDir(installDir).filePath(LootVersionMarker);
   const QFileInfo markerInfo(markerPath);
   if (!markerInfo.isFile() || markerInfo.isSymLink())
-    return false;
+    return {};
   QFile marker(markerPath);
   if (!marker.open(QIODevice::ReadOnly))
-    return false;
-  return QString::fromUtf8(marker.readAll()).trimmed() == requiredVersion;
+    return {};
+  return QString::fromUtf8(marker.readAll()).trimmed();
 }
 
 bool writeVersionMarker(const QString& installDir, const QString& version)
@@ -363,17 +373,105 @@ LootRelease pinnedLootRelease()
           QByteArray(LootAssetSha256)};
 }
 
+// Whether this Proton provides the icuuc.dll that LOOT 0.29.2+ needs. Only the
+// Proton itself counts: a prefix can keep the DLL from an earlier Proton.
+bool protonProvidesIcu(const QString& protonPath)
+{
+  if (protonPath.isEmpty())
+    return false;
+  const QFileInfo info(protonPath);
+  const QDir root(info.isFile() ? info.absolutePath() : protonPath);
+  for (const auto* dir : {"files/lib/wine", "files/lib64/wine", "dist/lib/wine",
+                          "dist/lib64/wine"}) {
+    if (QFileInfo(root.filePath(QString::fromLatin1(dir) +
+                                "/x86_64-windows/icuuc.dll"))
+            .isFile())
+      return true;
+  }
+  return false;
+}
+
+// Reads GitHub's release metadata. Returns an invalid release when it has no
+// win64 .7z with a SHA-256 digest at LOOT's own download location.
+LootRelease parseLatestRelease(const QByteArray& json)
+{
+  const QJsonObject root = QJsonDocument::fromJson(json).object();
+  LootRelease release;
+  release.version = root["tag_name"].toString().trimmed();
+  for (const auto& value : root["assets"].toArray()) {
+    const QJsonObject asset = value.toObject();
+    const QString name      = asset["name"].toString();
+    const QString url       = asset["browser_download_url"].toString();
+    const QString digest    = asset["digest"].toString();
+    if (!name.endsWith("-win64.7z", Qt::CaseInsensitive) ||
+        !url.startsWith(QString::fromLatin1(LootDownloadPrefix)) ||
+        !digest.startsWith("sha256:"))
+      continue;
+    release.assetName = name;
+    release.assetUrl  = url;
+    release.sha256Hex = digest.mid(7).toLatin1();
+    break;
+  }
+  return validRelease(release) ? release : LootRelease{};
+}
+
+QString ensureLootImpl(const QString& dataDir, const QString& protonPath,
+                       const HttpGet& get, const ExtractArchive& extract,
+                       const std::function<void(float)>& progressCb,
+                       const std::function<void(const QString&)>& statusCb,
+                       const std::atomic_bool* cancelFlag)
+{
+  const QString installed =
+      installedLootVersion(QDir(dataDir).filePath("tools/loot"));
+  const bool useLatest = protonProvidesIcu(protonPath);
+
+  LootRelease wanted = pinnedLootRelease();
+  if (useLatest) {
+    if (statusCb)
+      statusCb(QStringLiteral("Checking for LOOT updates..."));
+    const LootRelease latest =
+        parseLatestRelease(get(QString::fromLatin1(LootLatestReleaseUrl),
+                               cancelFlag, nullptr, QString{}));
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+      return QStringLiteral("LOOT download was cancelled");
+    if (validRelease(latest)) {
+      wanted = latest;
+    } else if (!installed.isEmpty()) {
+      MOBase::log::warn("Could not check for LOOT updates; using LOOT {}",
+                        installed);
+      return {};
+    } else {
+      MOBase::log::warn("Could not check for the latest LOOT; using LOOT {}",
+                        wanted.version);
+    }
+  } else {
+    MOBase::log::info("The selected Proton has no icuuc.dll; using LOOT {}",
+                      wanted.version);
+  }
+
+  if (installed == wanted.version)
+    return {};
+
+  const QString error = downloadLootImpl(dataDir, wanted, get, extract,
+                                         progressCb, statusCb, cancelFlag);
+  // With ICU available any installed version runs, so a failed update need not
+  // block sorting.
+  const bool cancelled =
+      cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+  if (!error.isEmpty() && !cancelled && useLatest &&
+      !installedLootVersion(QDir(dataDir).filePath("tools/loot")).isEmpty()) {
+    MOBase::log::warn("LOOT {} update failed ({}); using LOOT {}",
+                      wanted.version, error, installed);
+    return {};
+  }
+  return error;
+}
+
 }  // namespace
 
 QString lootInstallDir()
 {
   return QDir(fluorineDataDir()).filePath("tools/loot");
-}
-
-bool isLootInstalled()
-{
-  return isLootInstallCompatible(lootInstallDir(),
-                                 QString::fromLatin1(LootVersion));
 }
 
 QString getLootExePath()
@@ -383,9 +481,10 @@ QString getLootExePath()
   return info.isFile() && !info.isSymLink() ? path : QString{};
 }
 
-QString downloadLoot(const std::function<void(float)>& progressCb,
-                     const std::function<void(const QString&)>& statusCb,
-                     const std::atomic_bool* cancelFlag)
+QString ensureLoot(const QString& protonPath,
+                   const std::function<void(float)>& progressCb,
+                   const std::function<void(const QString&)>& statusCb,
+                   const std::atomic_bool* cancelFlag)
 {
   const QString dataDir = fluorineDataDir();
   HttpGet get = httpGet;
@@ -393,15 +492,15 @@ QString downloadLoot(const std::function<void(float)>& progressCb,
                                      const QString& dest) {
     return extract7z(archive, dest, dataDir);
   };
-  return downloadLootImpl(dataDir, pinnedLootRelease(), get, extract,
-                          progressCb, statusCb, cancelFlag);
+  return ensureLootImpl(dataDir, protonPath, get, extract, progressCb, statusCb,
+                        cancelFlag);
 }
 
 #ifdef FLUORINE_LOOTMANAGER_TESTING
 bool LootManagerTesting::isInstalledAt(const QString& installDir,
                                       const QString& requiredVersion)
 {
-  return isLootInstallCompatible(installDir, requiredVersion);
+  return installedLootVersion(installDir) == requiredVersion;
 }
 
 QString LootManagerTesting::downloadAt(
@@ -417,6 +516,14 @@ QString LootManagerTesting::downloadAt(
                   release.sha256Hex},
       dependencies.httpGet, dependencies.extractArchive, progressCb, statusCb,
       cancelFlag);
+}
+
+QString LootManagerTesting::ensureAt(
+    const QString& dataDir, const QString& protonPath,
+    const LootManagerTesting::Dependencies& dependencies)
+{
+  return ensureLootImpl(dataDir, protonPath, dependencies.httpGet,
+                        dependencies.extractArchive, nullptr, nullptr, nullptr);
 }
 
 LootManagerTesting::Release LootManagerTesting::pinnedRelease()

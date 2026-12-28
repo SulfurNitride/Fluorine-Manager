@@ -70,11 +70,18 @@ The directory should contain its `ModOrganizer.ini`.
 
 And all the buttons like associate with mod manager downloads button and MO2 OAuth also works.
 
-## Why Does Fluorine Install LOOT 0.29.1?
+## Which LOOT Version Does Fluorine Install?
 
-The managed Windows LOOT download is pinned to 0.29.1 for Proton compatibility.
-Newer LOOT releases changed their Wine runtime requirements; see
+The first time you press **Sort** in a session, Fluorine checks for the latest
+LOOT release and installs it if yours is older.
+
+LOOT 0.29.2 and newer need `icuuc.dll`, which some Proton versions do not include.
+If yours does not, Fluorine installs LOOT 0.29.1 instead, the last release that
+brings its own copy; see
 [issue #187](https://github.com/SulfurNitride/Fluorine-Manager/issues/187).
+To get the latest LOOT, switch to a Proton that includes it, such as a recent
+Proton-GE.
+
 Fluorine verifies the download and prepares the replacement before replacing
 an existing installation. Cancelling a download keeps the previous installation.
 

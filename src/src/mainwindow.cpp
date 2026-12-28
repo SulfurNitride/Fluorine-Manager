@@ -4323,11 +4323,15 @@ void MainWindow::on_sortButton_clicked()
     }
   }
 
-  // The managed LOOT check includes the pinned Wine-compatible version, so
-  // older markerless installs (including 0.29.2) are refreshed before launch.
-  if (!isLootInstalled()) {
+  // Check once per session and Proton. The right LOOT version depends on the
+  // Proton, so changing it needs a new check.
+  static QString checkedProton;
+  const QString protonPath =
+      FluorineConfig::resolvedProtonPath(m_OrganizerCore.settings().filename());
+  if (checkedProton != protonPath || checkedProton.isEmpty() ||
+      getLootExePath().isEmpty()) {
     auto* progress = new QProgressDialog(
-        tr("Downloading compatible LOOT...\nThis is required for plugin sorting."),
+        tr("Preparing LOOT...\nChecking for updates and downloading if needed."),
         tr("Cancel"), 0, 0, this);
     progress->setWindowTitle(tr("LOOT"));
     progress->setWindowModality(Qt::WindowModal);
@@ -4343,8 +4347,8 @@ void MainWindow::on_sortButton_clicked()
     QEventLoop loop;
     connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
     watcher.setFuture(
-        QtConcurrent::run([&cancelFlag]() -> QString {
-          return downloadLoot(nullptr, nullptr, &cancelFlag);
+        QtConcurrent::run([&cancelFlag, protonPath]() -> QString {
+          return ensureLoot(protonPath, nullptr, nullptr, &cancelFlag);
         }));
     progress->show();
     loop.exec();
@@ -4360,6 +4364,7 @@ void MainWindow::on_sortButton_clicked()
                            tr("LOOT download failed:\n%1").arg(err));
       return;
     }
+    checkedProton = protonPath;
   }
 
   const QString lootExe = getLootExePath();

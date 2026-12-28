@@ -35,6 +35,8 @@ QString downloadAt(const QString& dataDir, const Release& release,
                   const std::function<void(float)>& progressCb = nullptr,
                   const std::function<void(const QString&)>& statusCb = nullptr,
                   const std::atomic_bool* cancelFlag = nullptr);
+QString ensureAt(const QString& dataDir, const QString& protonPath,
+                 const Dependencies& dependencies);
 Release pinnedRelease();
 
 }  // namespace LootManagerTesting

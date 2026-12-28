@@ -251,6 +251,125 @@ TEST(LootManager, CancellationPreservesPreviousInstall)
             QByteArrayLiteral("old 0.29.2 executable"));
 }
 
+namespace
+{
+
+QString makeProton(const QString& root, bool withIcu)
+{
+  const QString proton = QDir(root).filePath("proton");
+  EXPECT_TRUE(writeFile(QDir(proton).filePath("proton"), "script"));
+  // icu.dll alone is what GE-Proton10 ships, and is not enough.
+  const QDir dlls(QDir(proton).filePath("files/lib/wine/x86_64-windows"));
+  EXPECT_TRUE(writeFile(dlls.filePath("icu.dll"), "dll"));
+  if (withIcu) {
+    EXPECT_TRUE(writeFile(dlls.filePath("icuuc.dll"), "dll"));
+  }
+  return proton;
+}
+
+QByteArray releaseJson(const QByteArray& archiveBytes, const QByteArray& urlBase)
+{
+  const QByteArray hash =
+      QCryptographicHash::hash(archiveBytes, QCryptographicHash::Sha256).toHex();
+  return R"({"tag_name":"9.9.9","assets":[)"
+         R"({"name":"loot_9.9.9-win64.exe","digest":"sha256:00",)"
+         R"("browser_download_url":")" + urlBase + R"(9.9.9/loot_9.9.9-win64.exe"},)"
+         R"({"name":"loot_9.9.9-win64.7z","digest":"sha256:)" + hash +
+         R"(","browser_download_url":")" + urlBase +
+         R"(9.9.9/loot_9.9.9-win64.7z"}]})";
+}
+
+const QByteArray OfficialBase = "https://github.com/loot/loot/releases/download/";
+
+// Serves metadata for in-memory requests and the archive for file downloads.
+LootManagerTesting::Dependencies serving(const QByteArray& json,
+                                         const QByteArray& archive,
+                                         QStringList& urls)
+{
+  auto dependencies    = dependenciesFor({}, archive);
+  dependencies.httpGet = [json, archive, &urls](
+      const QString& url, const std::atomic_bool*,
+      const std::function<void(float)>&, const QString& destination) {
+    urls << url;
+    if (destination.isEmpty())
+      return json;
+    if (!archive.isEmpty()) {
+      EXPECT_TRUE(writeFile(destination, archive));
+    }
+    return QByteArray{};
+  };
+  return dependencies;
+}
+
+}  // namespace
+
+TEST(LootManager, ProtonWithIcuGetsLatestReleaseOnce)
+{
+  QTemporaryDir temporary;
+  ExistingManagedTree tree(temporary.path());
+  const QString proton = makeProton(temporary.path(), true);
+  QStringList urls;
+  const auto dependencies =
+      serving(releaseJson("archive", OfficialBase), "archive", urls);
+
+  EXPECT_TRUE(LootManagerTesting::ensureAt(tree.dataDir, proton, dependencies).isEmpty());
+  EXPECT_EQ(readFile(markerPath(tree.installDir)), QByteArray("9.9.9\n"));
+  ASSERT_EQ(urls.size(), 2);
+  EXPECT_TRUE(urls[1].endsWith("loot_9.9.9-win64.7z"));
+
+  // Already current: only the metadata is requested.
+  EXPECT_TRUE(LootManagerTesting::ensureAt(tree.dataDir, proton, dependencies).isEmpty());
+  EXPECT_EQ(urls.size(), 3);
+}
+
+TEST(LootManager, ProtonWithoutIcuNeedsPinnedRelease)
+{
+  QTemporaryDir temporary;
+  ExistingManagedTree tree(temporary.path());
+  const QString proton = makeProton(temporary.path(), false);
+  QStringList urls;
+  const auto dependencies =
+      serving(releaseJson("archive", OfficialBase), "archive", urls);
+
+  // The fixture is not the real 0.29.1 archive, so its checksum fails. The
+  // installed 0.29.2 cannot run here and must not be reported as ready.
+  EXPECT_FALSE(LootManagerTesting::ensureAt(tree.dataDir, proton, dependencies).isEmpty());
+  EXPECT_EQ(urls, QStringList{LootManagerTesting::pinnedRelease().assetUrl});
+
+  ASSERT_TRUE(writeFile(markerPath(tree.installDir), "0.29.1\n"));
+  urls.clear();
+  EXPECT_TRUE(LootManagerTesting::ensureAt(tree.dataDir, proton, dependencies).isEmpty());
+  EXPECT_TRUE(urls.isEmpty());
+}
+
+TEST(LootManager, FailedUpdateKeepsUsableInstall)
+{
+  // Offline, a release hosted elsewhere, and a failed archive download.
+  const QList<QByteArray> responses{
+      {}, releaseJson("archive", "https://example.test/"),
+      releaseJson("archive", OfficialBase)};
+  for (const auto& json : responses) {
+    QTemporaryDir temporary;
+    ExistingManagedTree tree(temporary.path());
+    const QString proton = makeProton(temporary.path(), true);
+    QStringList urls;
+    EXPECT_TRUE(LootManagerTesting::ensureAt(tree.dataDir, proton,
+                                             serving(json, {}, urls)).isEmpty());
+    EXPECT_EQ(readFile(markerPath(tree.installDir)), QByteArray("0.29.2\n"));
+  }
+}
+
+TEST(LootManager, FailedCheckWithoutInstallUsesPinnedRelease)
+{
+  QTemporaryDir temporary;
+  const QString proton = makeProton(temporary.path(), true);
+  QStringList urls;
+  EXPECT_FALSE(LootManagerTesting::ensureAt(temporary.path(), proton,
+                                            serving({}, {}, urls)).isEmpty());
+  ASSERT_EQ(urls.size(), 2);
+  EXPECT_EQ(urls[1], LootManagerTesting::pinnedRelease().assetUrl);
+}
+
 int main(int argc, char** argv)
 {
   QTemporaryDir bus;
