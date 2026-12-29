@@ -130,7 +130,7 @@ public:
 
     QStyleOptionProgressBar bar;
     bar.rect = itemOption.rect.adjusted(5, 4, -5, -4);
-    bar.state = itemOption.state;
+    bar.state = itemOption.state | QStyle::State_Horizontal;
     bar.direction = itemOption.direction;
     bar.palette = itemOption.palette;
     bar.fontMetrics = itemOption.fontMetrics;
