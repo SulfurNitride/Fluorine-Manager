@@ -795,9 +795,11 @@ fi
 # GBM must match the host's Mesa/DRI drivers; TLS uses the host OpenSSL runtime.
 # Fontconfig must also match the host configuration it parses.
 # libOpenGL must match the host's libGLdispatch.
+# Expat must be at least as new as the one the host's fontconfig and Mesa use.
 rm -f "${BIN_DST}"/lib/libgbm.so* "${BIN_DST}"/lib/libOpenGL.so* \
       "${BIN_DST}"/lib/libssl.so* "${BIN_DST}"/lib/libcrypto.so* \
-      "${BIN_DST}"/lib/libfontconfig.so* 2>/dev/null || true
+      "${BIN_DST}"/lib/libfontconfig.so* "${BIN_DST}"/lib/libexpat.so* \
+      2>/dev/null || true
 # Retire partial NSS/NSPR bundles too, including copies from older installers.
 rm -f "${BIN_DST}"/lib/lib{nss3,nssutil3,smime3,ssl3,nspr4,plc4,plds4,softokn3,freebl3,freeblpriv3,nssckbi,nssdbm3}.so* \
       2>/dev/null || true
